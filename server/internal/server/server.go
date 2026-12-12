@@ -36,6 +36,7 @@ import (
 	"nullwire/server/internal/hub"
 	"nullwire/server/internal/mailbox"
 	"nullwire/server/internal/protocol"
+	"nullwire/server/internal/turn"
 )
 
 // Defaults (AGENTS.md §4).
@@ -63,7 +64,10 @@ type Config struct {
 	AllowedOrigins    []string // websocket OriginPatterns (empty = same-host default)
 	TrustProxy        bool     // honour X-Forwarded-For for per-IP limiting (trusted proxies only)
 	Mailbox           mailbox.Config
-	Logger            *log.Logger // nil = discard
+	// TurnProvider supplies ICE servers for RTC_CONFIG replies. Nil means
+	// STUN-only defaults (free public STUN, no TURN credentials).
+	TurnProvider turn.Provider
+	Logger       *log.Logger // nil = discard
 }
 
 // Server is the relay HTTP/WebSocket server. Construct with New; serve
@@ -75,6 +79,7 @@ type Server struct {
 	registry  *hub.Registry
 	prekeys   *hub.PreKeyStore
 	mailbox   *mailbox.Mailbox
+	turns     turn.Provider
 	ackRoutes *ackRouteCache
 	mux       *http.ServeMux
 	logger    *log.Logger
@@ -107,12 +112,17 @@ func New(cfg Config, verifier *auth.Verifier, registry *hub.Registry, prekeys *h
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
+	turnProvider := cfg.TurnProvider
+	if turnProvider == nil {
+		turnProvider = turn.NewSTUNOnlyProvider()
+	}
 	s := &Server{
 		cfg:       cfg,
 		verifier:  verifier,
 		registry:  registry,
 		prekeys:   prekeys,
 		mailbox:   mb,
+		turns:     turnProvider,
 		ackRoutes: newAckRouteCache(defaultMaxAckRoutes),
 		logger:    logger,
 		now:       time.Now,
@@ -189,6 +199,15 @@ func (s *Server) Run(ctx context.Context) error {
 	s.mu.Lock()
 	s.boundAddr = ln.Addr().String()
 	s.mu.Unlock()
+
+	// Embedded TURN (when configured) lives/dies with the relay process.
+	if starter, ok := s.turns.(turn.Starter); ok {
+		if err := starter.Start(ctx); err != nil {
+			s.logger.Printf("nullwire-relay: embedded TURN unavailable")
+		} else {
+			defer func() { _ = starter.Close() }()
+		}
+	}
 
 	sweepCtx, stopSweep := context.WithCancel(ctx)
 	defer stopSweep()

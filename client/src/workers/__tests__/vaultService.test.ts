@@ -124,6 +124,56 @@ describe('VaultService identity + sessions (worker-owned keys)', () => {
     await aliceRestarted.close();
   });
 
+  it('concurrent encryptMessage calls are serialized per peer (no duplicate header counts)', async () => {
+    const alice = await makeService(ALICE_KEY, new MemoryBackend(), new MemoryMediaBackend());
+    const bob = await makeService(BOB_KEY, new MemoryBackend(), new MemoryMediaBackend());
+    const aliceBundle = (await alice.handle('generateIdentity', {})) as {
+      deviceIdHex: string; x25519PublicKeyHex: string;
+    };
+    const bobBundle = (await bob.handle('generateIdentity', {})) as {
+      deviceIdHex: string; ed25519PublicKeyHex: string; x25519PublicKeyHex: string;
+      signedPreKeyPublicKeyHex: string; signedPreKeySignatureHex: string;
+      oneTimePreKeys: Array<{ keyIdHex: string; publicKeyHex: string }>;
+    };
+    const initiated = (await alice.handle('initiateSession', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      peerBundle: {
+        identityEd25519PublicKeyHex: bobBundle.ed25519PublicKeyHex,
+        identityX25519PublicKeyHex: bobBundle.x25519PublicKeyHex,
+        signedPreKeyPublicKeyHex: bobBundle.signedPreKeyPublicKeyHex,
+        signedPreKeySignatureHex: bobBundle.signedPreKeySignatureHex,
+        oneTimePreKey: bobBundle.oneTimePreKeys[0] ?? null,
+      },
+    })) as { ephemeralPublicKeyHex: string; usedOneTimePreKeyIdHex: string | null };
+    await bob.handle('respondSession', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      ephemeralPublicKeyHex: initiated.ephemeralPublicKeyHex,
+      initiatorIdentityX25519PublicKeyHex: aliceBundle.x25519PublicKeyHex,
+      oneTimePreKeyIdHex: initiated.usedOneTimePreKeyIdHex,
+    });
+
+    // Fire both encrypts without awaiting between them: without per-peer
+    // serialization both could derive from the same chain key/header count
+    // and the second would be rejected as a replay by the receiver.
+    const enc = async (text: string) =>
+      (await alice.handle('encryptMessage', {
+        peerDeviceIdHex: bobBundle.deviceIdHex,
+        plaintextHex: bytesToHex(utf8Encode(text)),
+      })) as { envelopeHex: string };
+    const [e1, e2] = await Promise.all([enc('first concurrent'), enc('second concurrent')]);
+    expect(e1.envelopeHex).not.toBe(e2.envelopeHex);
+
+    const dec = async (envelopeHex: string) =>
+      new TextDecoder().decode(hexToBytes(((await bob.handle('decryptMessage', {
+        peerDeviceIdHex: aliceBundle.deviceIdHex,
+        envelopeHex,
+      })) as { plaintextHex: string }).plaintextHex));
+    const texts = [await dec(e1.envelopeHex), await dec(e2.envelopeHex)].sort();
+    expect(texts).toEqual(['first concurrent', 'second concurrent']);
+    await alice.close();
+    await bob.close();
+  });
+
   it('signAuthChallenge verifies over nonce||DeviceID and leaks no private key', async () => {
     const svc = await makeService(ALICE_KEY);
     const bundle = (await svc.handle('generateIdentity', {})) as {

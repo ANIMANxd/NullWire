@@ -36,6 +36,8 @@
 | `MAX_ONE_TIME_PREKEYS_BUNDLE` | `1` | Maximum one-time prekeys in a `PREKEY_BUNDLE` response. |
 | `MAX_PUSH_ENDPOINT_LEN` | `4096` | Maximum Web Push endpoint length in bytes (UTF-8). |
 | `MAX_ERROR_REASON_LEN` | `256` | Maximum `ERROR` reason length in bytes. |
+| `MAX_RTC_CONFIG_SERVERS` | `32` | Maximum ICE server entries in one `RTC_CONFIG` response. |
+| `MAX_RTC_CONFIG_FIELD_LEN` | `256` | Maximum bytes per `RTC_CONFIG` url/username/credential field. |
 
 ## 2. Frame Header (Fixed 46 Bytes)
 
@@ -93,6 +95,7 @@ here are reserved and MUST be rejected by decoders.
 | `0x0C` | `PING` | Either | §4.11 |
 | `0x0D` | `PONG` | Either (reply to `PING`) | §4.11 |
 | `0x0E` | `ERROR` | Either (normally Server → Client) | §4.12 |
+| `0x0F` | `RTC_CONFIG` | Client → Server (empty request); Server → Client (response, authenticated peers only) | §4.13 |
 
 `TargetDeviceID` conventions (enforced above the codec):
 
@@ -240,6 +243,26 @@ Empty payload (heartbeat handled by the transport layer; the server replies
 Validation: payload at least 2 bytes (`invalid payload length`); reason
 length `<= 256`; every reason byte printable ASCII.
 
+### 4.13 `RTC_CONFIG` — empty (request) or response layout
+
+Direction-dependent payload: an **empty payload is a request**
+(Client → Server; the relay answers post-auth only, so credentials are
+delivered exclusively to allowlisted peers). The **response**
+(Server → Client) layout is:
+
+| Offset | Size | Field |
+| :--- | :--- | :--- |
+| `0` | 2B | `serverCount` — uint16 BE, `0..32` (`invalid RTC_CONFIG server count`) |
+| `2` | var | Per server: `urlLen` u16 ‖ `url` (UTF-8, `1..256` bytes) ‖ `usernameLen` u16 ‖ `username` ‖ `credentialLen` u16 ‖ `credential` |
+| end | 4B | `ttlSeconds` — uint32 BE credentials validity horizon |
+
+STUN-only entries carry empty username/credential. Field length violations
+(`invalid RTC_CONFIG <field> length`) and non-UTF-8 fields
+(`invalid RTC_CONFIG <field> UTF-8`) are rejected; running out of bytes is
+`invalid payload length`. TURN credentials here are short-lived RFC 5389
+REST-style ephemeral credentials; `ttlSeconds` is the lifetime the client
+should assume. The relay never logs URLs, usernames, or credentials.
+
 Known error codes (informational; not enforced by the codec):
 
 | Code | Name |
@@ -307,6 +330,7 @@ Per-type `payload` objects:
 | `RTC_SIGNAL` | `subtype` (`"OFFER"`/`"ANSWER"`/`"ICE_CANDIDATE"`/`"HANGUP"`), `encryptedPayloadHex` |
 | `PUSH_REGISTER` | `endpoint` (UTF-8 string), `p256dhHex`, `authHex` |
 | `ERROR` | `code` (number), `reason` (string) |
+| `RTC_CONFIG` | `servers`: `[{url, username, credential}]`, `ttlSeconds` (number), `isRequest` (boolean; true for the empty request form) |
 
 ## 6. Implementation Notes
 

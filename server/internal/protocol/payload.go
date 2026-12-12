@@ -593,6 +593,158 @@ func DecodeErrorPayload(buf []byte) (ErrorPayload, error) {
 	return p, nil
 }
 
+// ---- §4.13 RTC_CONFIG -------------------------------------------------------
+//
+// Either direction: an empty payload is a client request (authenticated
+// peers only — the relay answers post-auth); the response layout is
+// serverCount(u16BE) ‖ per-server(urlLen u16 ‖ url ‖ usernameLen u16 ‖
+// username ‖ credentialLen u16 ‖ credential) ‖ ttlSeconds(u32BE).
+// STUN-only entries carry empty username/credential. Credentials are
+// short-lived TURN credentials (RFC 5389 REST auth); ttlSeconds is the
+// remaining validity the client should assume.
+
+// MaxRTCConfigServers caps entries in one RTC_CONFIG response.
+const MaxRTCConfigServers = 32
+
+// MaxRTCConfigFieldLen caps each url/username/credential field in bytes.
+const MaxRTCConfigFieldLen = 256
+
+// RTCConfigServer is one ICE server entry (§4.13).
+type RTCConfigServer struct {
+	URL        string
+	Username   string
+	Credential string
+}
+
+// RTCConfigPayload is the §4.13 payload. IsRequest is set by decoding an
+// empty payload (client → server request).
+type RTCConfigPayload struct {
+	Servers    []RTCConfigServer
+	TTLSeconds uint32
+	IsRequest  bool
+}
+
+func validateRTCConfigField(value string, field string, allowEmpty bool) error {
+	if len(value) > MaxRTCConfigFieldLen || (!allowEmpty && len(value) == 0) {
+		return fmt.Errorf("%w: invalid RTC_CONFIG %s length: %d", ErrInvalidPayload, field, len(value))
+	}
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%w: invalid RTC_CONFIG %s UTF-8", ErrInvalidPayload, field)
+	}
+	return nil
+}
+
+// AppendRTCConfigRequestPayload appends the empty §4.13 request payload.
+func AppendRTCConfigRequestPayload(dst []byte) ([]byte, error) {
+	return dst, nil
+}
+
+// AppendRTCConfigPayload validates and appends a §4.13 response payload.
+func AppendRTCConfigPayload(dst []byte, p RTCConfigPayload) ([]byte, error) {
+	if p.IsRequest {
+		return dst, nil
+	}
+	if len(p.Servers) > MaxRTCConfigServers {
+		return dst, fmt.Errorf("%w: invalid RTC_CONFIG server count: %d", ErrInvalidPayload, len(p.Servers))
+	}
+	for _, s := range p.Servers {
+		if err := validateRTCConfigField(s.URL, "url", false); err != nil {
+			return dst, err
+		}
+		if err := validateRTCConfigField(s.Username, "username", true); err != nil {
+			return dst, err
+		}
+		if err := validateRTCConfigField(s.Credential, "credential", true); err != nil {
+			return dst, err
+		}
+	}
+	var b2 [2]byte
+	binary.BigEndian.PutUint16(b2[:], uint16(len(p.Servers)))
+	dst = append(dst, b2[:]...)
+	for _, s := range p.Servers {
+		for _, field := range []string{s.URL, s.Username, s.Credential} {
+			binary.BigEndian.PutUint16(b2[:], uint16(len(field)))
+			dst = append(dst, b2[:]...)
+			dst = append(dst, field...)
+		}
+	}
+	var b4 [4]byte
+	binary.BigEndian.PutUint32(b4[:], p.TTLSeconds)
+	dst = append(dst, b4[:]...)
+	return dst, nil
+}
+
+// DecodeRTCConfigPayload parses a §4.13 payload (empty = request).
+func DecodeRTCConfigPayload(buf []byte) (RTCConfigPayload, error) {
+	var p RTCConfigPayload
+	if len(buf) == 0 {
+		p.IsRequest = true
+		return p, nil
+	}
+	off := 0
+	need := func(n int) error {
+		if len(buf)-off < n {
+			return invalidLenErr(FrameTypeRTCConfig, len(buf))
+		}
+		return nil
+	}
+	readField := func(field string, allowEmpty bool) (string, error) {
+		if err := need(2); err != nil {
+			return "", err
+		}
+		n := int(binary.BigEndian.Uint16(buf[off : off+2]))
+		off += 2
+		if err := validateRTCConfigField(string(buf[off:min(len(buf), off+n)]), field, allowEmpty); n <= MaxRTCConfigFieldLen && err != nil {
+			// Length problems are reported below by the bounds check;
+			// encoding problems keep their specific error.
+			if !utf8.ValidString(string(buf[off:min(len(buf), off+n)])) {
+				return "", err
+			}
+		}
+		if err := need(n); err != nil {
+			return "", err
+		}
+		value := string(buf[off : off+n])
+		off += n
+		if err := validateRTCConfigField(value, field, allowEmpty); err != nil {
+			return "", err
+		}
+		return value, nil
+	}
+	if err := need(2); err != nil {
+		return p, err
+	}
+	count := int(binary.BigEndian.Uint16(buf[off : off+2]))
+	off += 2
+	if count > MaxRTCConfigServers {
+		return p, fmt.Errorf("%w: invalid RTC_CONFIG server count: %d", ErrInvalidPayload, count)
+	}
+	for i := 0; i < count; i++ {
+		url, err := readField("url", false)
+		if err != nil {
+			return p, err
+		}
+		username, err := readField("username", true)
+		if err != nil {
+			return p, err
+		}
+		credential, err := readField("credential", true)
+		if err != nil {
+			return p, err
+		}
+		p.Servers = append(p.Servers, RTCConfigServer{URL: url, Username: username, Credential: credential})
+	}
+	if err := need(4); err != nil {
+		return p, err
+	}
+	p.TTLSeconds = binary.BigEndian.Uint32(buf[off : off+4])
+	off += 4
+	if off != len(buf) {
+		return p, invalidLenErr(FrameTypeRTCConfig, len(buf))
+	}
+	return p, nil
+}
+
 // ---- helpers / dispatch --------------------------------------------------
 
 func invalidLenErr(ft FrameType, got int) error {
@@ -655,6 +807,9 @@ func ValidatePayload(f *Frame) error {
 		return err
 	case FrameTypeError:
 		_, err := DecodeErrorPayload(f.Payload)
+		return err
+	case FrameTypeRTCConfig:
+		_, err := DecodeRTCConfigPayload(f.Payload)
 		return err
 	default:
 		return fmt.Errorf("%w: 0x%02x", ErrUnknownFrameType, byte(f.Type))

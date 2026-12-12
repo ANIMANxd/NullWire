@@ -65,7 +65,7 @@ var (
 // FrameType is the registry enum from docs/PROTOCOL.md §3.
 type FrameType byte
 
-// Frame types (registry values 0x01..0x0E).
+// Frame types (registry values 0x01..0x0F).
 const (
 	FrameTypeAuthChallenge FrameType = 0x01
 	FrameTypeAuthResponse  FrameType = 0x02
@@ -81,6 +81,7 @@ const (
 	FrameTypePing          FrameType = 0x0C
 	FrameTypePong          FrameType = 0x0D
 	FrameTypeError         FrameType = 0x0E
+	FrameTypeRTCConfig     FrameType = 0x0F
 )
 
 // String returns the registry name, or "UNKNOWN" for values outside the
@@ -115,6 +116,8 @@ func (t FrameType) String() string {
 		return "PONG"
 	case FrameTypeError:
 		return "ERROR"
+	case FrameTypeRTCConfig:
+		return "RTC_CONFIG"
 	default:
 		return "UNKNOWN"
 	}
@@ -122,7 +125,7 @@ func (t FrameType) String() string {
 
 // Valid reports whether t is in the §3 registry.
 func (t FrameType) Valid() bool {
-	return t >= FrameTypeAuthChallenge && t <= FrameTypeError
+	return t >= FrameTypeAuthChallenge && t <= FrameTypeRTCConfig
 }
 
 // ParseFrameType maps a registry name to its value. ok is false for unknown
@@ -157,6 +160,8 @@ func ParseFrameType(name string) (t FrameType, ok bool) {
 		return FrameTypePong, true
 	case "ERROR":
 		return FrameTypeError, true
+	case "RTC_CONFIG":
+		return FrameTypeRTCConfig, true
 	default:
 		return 0, false
 	}

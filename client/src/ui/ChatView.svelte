@@ -140,19 +140,17 @@
       <div class="flex shrink-0 items-center">
         <button
           type="button"
-          aria-label="Voice call (coming in a later milestone)"
-          title="Voice calls arrive in a later milestone"
-          disabled
-          class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted opacity-50"
+          aria-label="Start encrypted voice call"
+          onclick={() => void store.startVoiceCall()}
+          class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
         >
           <Icon name="phone" size={18} />
         </button>
         <button
           type="button"
-          aria-label="Video call (coming in a later milestone)"
-          title="Video calls arrive in a later milestone"
-          disabled
-          class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted opacity-50"
+          aria-label="Start encrypted video call"
+          onclick={() => void store.startVideoCall()}
+          class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
         >
           <Icon name="video" size={19} />
         </button>

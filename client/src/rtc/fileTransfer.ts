@@ -34,6 +34,9 @@ export const FT_FRAME_MEDIA = 0x10;
 export const FT_FRAME_MEDIA_ACK = 0x11;
 export const FT_DEFAULT_HIGH_WATER_BYTES = 1024 * 1024;
 export const FT_DEFAULT_LOW_WATER_BYTES = 256 * 1024;
+/** RTC_SIGNAL app-layer routing byte (after the 16B sender hint): separates file-transfer signals from call signals (Prompt 07) so exactly one manager ratchet-decrypts each payload. */
+export const SIGNAL_ROUTE_FILE = 0x01;
+export const SIGNAL_ROUTE_CALL = 0x02;
 const FT_MAGIC = utf8Encode('NWFT');
 
 export type TransferDirection = 'out' | 'in';
@@ -515,7 +518,7 @@ export class RtcFileTransferManager {
     subtype: RtcSignalSubtype,
   ): Promise<string | null> {
     const outer = await this.deps.signaling.encryptSignal(peerHex, utf8Encode(JSON.stringify(message)));
-    const wire = concatBytes(this.ownDeviceId, outer);
+    const wire = concatBytes(this.ownDeviceId, new Uint8Array([SIGNAL_ROUTE_FILE]), outer);
     return this.deps.transport.sendRtcSignal(peerHex, subtype, wire);
   }
 
@@ -590,6 +593,7 @@ export class RtcFileTransferManager {
     if (t === undefined) return;
     t.cancelled = true;
     const wasState = t.snapshot.state;
+    this.clearPendingOffers(transferId);
     this.setState(t, 'cancelled');
     t.receiver?.discard();
     t.receiver = undefined;
@@ -646,9 +650,10 @@ export class RtcFileTransferManager {
   }
 
   async handleSignal(payloadWire: Uint8Array): Promise<void> {
-    if (payloadWire.length <= 16) return;
+    if (payloadWire.length <= 17) return;
+    if ((payloadWire[16] ?? 0) !== SIGNAL_ROUTE_FILE) return; // routed elsewhere (calls)
     const senderHex = bytesToHex(payloadWire.subarray(0, 16));
-    const outer = payloadWire.subarray(16);
+    const outer = payloadWire.subarray(17);
     let plaintext: Uint8Array;
     try {
       plaintext = await this.deps.signaling.decryptSignal(senderHex, outer);
@@ -667,6 +672,7 @@ export class RtcFileTransferManager {
         return;
       case 'answer': {
         const t = this.transfers.get(message.transferId);
+        this.clearPendingOffers(message.transferId);
         if (t?.pc !== undefined) {
           await t.pc.setRemoteDescription(message.sdp).catch(() => undefined);
           this.clearRetry(t);
@@ -692,6 +698,14 @@ export class RtcFileTransferManager {
       }
       default:
         return;
+    }
+  }
+
+  private clearPendingOffers(transferId: string): void {
+    for (const [msgIdHex, id] of [...this.pendingOffers.entries()]) {
+      if (id === transferId) {
+        this.pendingOffers.delete(msgIdHex);
+      }
     }
   }
 
@@ -728,6 +742,7 @@ export class RtcFileTransferManager {
 
   private async negotiate(t: ActiveTransfer): Promise<void> {
     if (t.cancelled || t.snapshot.state === 'complete' || t.snapshot.state === 'cancelled') return;
+    this.clearPendingOffers(t.snapshot.transferId);
     // One live PC per peer: retire any previous (completed) channel to them.
     for (const other of this.transfers.values()) {
       if (other !== t && other.snapshot.peerHex === t.snapshot.peerHex) {
@@ -859,6 +874,7 @@ export class RtcFileTransferManager {
     channel.onopen = () => {
       t.channelOpen = true;
       this.clearRetry(t);
+      this.clearPendingOffers(t.snapshot.transferId);
       if (t.snapshot.direction === 'out' && t.data !== undefined) {
         void this.streamOutgoing(t);
       }

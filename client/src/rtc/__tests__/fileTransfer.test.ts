@@ -323,6 +323,32 @@ describe('RtcFileTransferManager waiting/retry states', () => {
     manager.close();
   });
 
+  it('clears pending offer correlations when the answer arrives', async () => {
+    const { manager, channels } = makeManager();
+    const transferId = '44'.repeat(16);
+    await manager.startOutgoing({
+      peerHex: 'ab'.repeat(16),
+      transferId,
+      messageId: transferId,
+      filename: 'clip.mp4',
+      contentType: 'video/mp4',
+      data: new Uint8Array(1024),
+    });
+    await tick(20);
+    const internals = manager as unknown as { pendingOffers: Map<string, string> };
+    expect(internals.pendingOffers.size).toBe(1);
+
+    const wire = concatBytes(
+      hexToBytes('ab'.repeat(16)),
+      new Uint8Array([0x01]), // SIGNAL_ROUTE_FILE
+      utf8Encode(JSON.stringify({ action: 'answer', transferId, sdp: { type: 'answer', sdp: 'remote' } })),
+    );
+    await manager.handleSignal(wire);
+    expect(internals.pendingOffers.size).toBe(0);
+    void channels;
+    manager.close();
+  });
+
   it('exposes snapshots for UI progress rendering', async () => {
     const { manager } = makeManager();
     await manager.startOutgoing({

@@ -4,6 +4,7 @@
   import { ChatStore } from '../state/chatStore.svelte';
   import { shortDeviceId } from '../state/contactCard';
   import AddFriend from './AddFriend.svelte';
+  import CallOverlay from './CallOverlay.svelte';
   import ChatView from './ChatView.svelte';
   import ConversationInspector from './ConversationInspector.svelte';
   import ConversationList from './ConversationList.svelte';
@@ -170,6 +171,8 @@
   }}
 />
 
+<CallOverlay {store} />
+
 {#if mobilePanel !== 'none'}
   <div
     class="fixed inset-0 z-50 flex items-end justify-center md:hidden"
@@ -199,8 +202,9 @@
       </header>
       {#if mobilePanel === 'calls'}
         <p class="rounded-md border border-outline bg-surface-elevated p-md font-body text-body-sm text-on-surface-muted">
-          Voice and video calls arrive in a later milestone, over direct encrypted WebRTC. Text
-          messaging here is already end-to-end encrypted.
+          Start voice and video calls from the phone and camera buttons in a chat header. Calls
+          are end-to-end encrypted; media flows direct P2P or via TURN — never through the relay
+          mailbox.
         </p>
       {:else}
         <section class="flex flex-col gap-xs rounded-md border border-outline bg-surface-elevated p-md" aria-label="Vault status">

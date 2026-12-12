@@ -716,6 +716,94 @@ export function decodeErrorPayload(buf: Uint8Array): ErrorPayload {
   return { code, reason };
 }
 
+// ---- §4.13 RTC_CONFIG -----------------------------------------------------
+
+export const MAX_RTC_CONFIG_SERVERS = 32;
+export const MAX_RTC_CONFIG_FIELD_LEN = 256;
+
+export interface RtcConfigServer {
+  url: string;
+  username: string;
+  credential: string;
+}
+
+export interface RtcConfigPayload {
+  servers: RtcConfigServer[];
+  ttlSeconds: number;
+  /** True when decoded from the empty client→server request payload. */
+  isRequest: boolean;
+}
+
+function validateRtcConfigField(value: string, field: string, allowEmpty: boolean, byteLen: number): void {
+  if (byteLen > MAX_RTC_CONFIG_FIELD_LEN || (!allowEmpty && byteLen === 0)) {
+    throw new Error(`nullwire protocol: invalid RTC_CONFIG ${field} length: ${byteLen}`);
+  }
+  void value;
+}
+
+/** Empty client→server RTC_CONFIG request payload. */
+export function encodeRtcConfigRequestPayload(): Uint8Array {
+  return new Uint8Array(0);
+}
+
+export function encodeRtcConfigPayload(p: RtcConfigPayload): Uint8Array {
+  if (p.isRequest) {
+    return new Uint8Array(0);
+  }
+  if (p.servers.length > MAX_RTC_CONFIG_SERVERS) {
+    throw new Error(`nullwire protocol: invalid RTC_CONFIG server count: ${p.servers.length}`);
+  }
+  const enc = (s: string): Uint8Array => utf8Encoder.encode(s);
+  const fields: Uint8Array[] = [];
+  for (const server of p.servers) {
+    const url = enc(server.url);
+    const username = enc(server.username);
+    const credential = enc(server.credential);
+    validateRtcConfigField(server.url, 'url', false, url.length);
+    validateRtcConfigField(server.username, 'username', true, username.length);
+    validateRtcConfigField(server.credential, 'credential', true, credential.length);
+    fields.push(url, username, credential);
+  }
+  const w = new Writer(2 + fields.reduce((n, f) => n + 2 + f.length, 0) + 4);
+  w.u16(p.servers.length);
+  for (const field of fields) {
+    w.u16(field.length);
+    w.bytes(field);
+  }
+  w.u32(p.ttlSeconds);
+  return w.done();
+}
+
+export function decodeRtcConfigPayload(buf: Uint8Array): RtcConfigPayload {
+  if (buf.length === 0) {
+    return { servers: [], ttlSeconds: 0, isRequest: true };
+  }
+  const r = new Reader(buf, FrameType.RtcConfig);
+  const utf8 = (field: string, allowEmpty: boolean): string => {
+    const len = r.u16();
+    const bytes = r.take(len);
+    let value: string;
+    try {
+      value = utf8Decoder.decode(bytes);
+    } catch {
+      throw new Error(`nullwire protocol: invalid RTC_CONFIG ${field} UTF-8`);
+    }
+    validateRtcConfigField(value, field, allowEmpty, len);
+    return value;
+  };
+  const count = r.u16();
+  if (count > MAX_RTC_CONFIG_SERVERS) {
+    throw new Error(`nullwire protocol: invalid RTC_CONFIG server count: ${count}`);
+  }
+  const servers: RtcConfigServer[] = [];
+  for (let i = 0; i < count; i++) {
+    servers.push({ url: utf8('url', false), username: utf8('username', true), credential: utf8('credential', true) });
+  }
+  const ttlSeconds = r.u32();
+  r.finish();
+  return { servers, ttlSeconds, isRequest: false };
+}
+
 // ---- dispatch ------------------------------------------------------------
 
 /**
@@ -769,6 +857,9 @@ export function validatePayload(frame: Frame): void {
       return;
     case FrameType.Error:
       decodeErrorPayload(buf);
+      return;
+    case FrameType.RtcConfig:
+      decodeRtcConfigPayload(buf);
       return;
     default:
       throw new Error(

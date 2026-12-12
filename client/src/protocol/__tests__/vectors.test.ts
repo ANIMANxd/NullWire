@@ -31,6 +31,7 @@ import {
   decodePreKeyFetchPayload,
   decodePreKeyUploadPayload,
   decodePushRegisterPayload,
+  decodeRtcConfigPayload,
   decodeRtcSignalPayload,
   encodeAuthChallengePayload,
   encodeAuthOkPayload,
@@ -45,6 +46,7 @@ import {
   encodePreKeyFetchPayload,
   encodePreKeyUploadPayload,
   encodePushRegisterPayload,
+  encodeRtcConfigPayload,
   encodeRtcSignalPayload,
   msgAckStatusName,
   rtcSignalSubtypeName,
@@ -234,6 +236,29 @@ function checkPayloadFields(v: ValidVector, f: Frame): void {
       expect(p.reason).toBe(stringField(payload, 'reason'));
       break;
     }
+    case FrameType.RtcConfig: {
+      const p = decodeRtcConfigPayload(f.payload);
+      expect(p.isRequest).toBe(payload['isRequest'] === true);
+      if (!p.isRequest) {
+        expect(p.ttlSeconds).toBe(numberField(payload, 'ttlSeconds'));
+        const rawServers = payload['servers'];
+        if (!Array.isArray(rawServers)) {
+          throw new Error('servers missing/not an array');
+        }
+        expect(p.servers).toHaveLength(rawServers.length);
+        rawServers.forEach((raw, i) => {
+          if (typeof raw !== 'object' || raw === null) {
+            throw new Error(`servers[${i}] not an object`);
+          }
+          const entry = raw as Record<string, unknown>;
+          const server = p.servers[i] as (typeof p.servers)[number];
+          expect(server.url).toBe(stringField(entry, 'url'));
+          expect(server.username).toBe(stringField(entry, 'username'));
+          expect(server.credential).toBe(stringField(entry, 'credential'));
+        });
+      }
+      break;
+    }
     default:
       throw new Error(`unhandled frame type ${String(f.type)}`);
   }
@@ -272,6 +297,8 @@ function reencodePayload(f: Frame): Uint8Array {
       return encodePongPayload();
     case FrameType.Error:
       return encodeErrorPayload(decodeErrorPayload(f.payload));
+    case FrameType.RtcConfig:
+      return encodeRtcConfigPayload(decodeRtcConfigPayload(f.payload));
     default:
       throw new Error(`no payload encoder for ${frameTypeName(f.type)}`);
   }
@@ -280,7 +307,7 @@ function reencodePayload(f: Frame): Uint8Array {
 describe('golden vectors: valid frames', () => {
   it('covers every FrameType in the registry', () => {
     const seen = new Set<string>(vectors.valid.map((v) => v.frameType));
-    for (let value = FrameType.AuthChallenge; value <= FrameType.Error; value++) {
+    for (let value = FrameType.AuthChallenge; value <= FrameType.RtcConfig; value++) {
       expect(seen.has(frameTypeName(value)), `no valid vector for ${frameTypeName(value)}`).toBe(true);
     }
   });

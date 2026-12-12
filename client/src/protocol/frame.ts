@@ -47,6 +47,7 @@ export enum FrameType {
   Ping = 0x0c,
   Pong = 0x0d,
   Error = 0x0e,
+  RtcConfig = 0x0f,
 }
 
 const FRAME_TYPE_NAMES: ReadonlyMap<number, string> = new Map<number, string>([
@@ -64,6 +65,7 @@ const FRAME_TYPE_NAMES: ReadonlyMap<number, string> = new Map<number, string>([
   [FrameType.Ping, 'PING'],
   [FrameType.Pong, 'PONG'],
   [FrameType.Error, 'ERROR'],
+  [FrameType.RtcConfig, 'RTC_CONFIG'],
 ]);
 
 const FRAME_TYPE_BY_NAME: ReadonlyMap<string, FrameType> = new Map<string, FrameType>(

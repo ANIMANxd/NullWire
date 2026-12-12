@@ -35,6 +35,7 @@ import {
   decodeMsgAckPayload,
   decodeMsgDeliverPayload,
   decodePreKeyBundlePayload,
+  decodeRtcConfigPayload,
   decodeRtcSignalPayload,
   encodeAuthResponsePayload,
   encodeFrame,
@@ -43,11 +44,13 @@ import {
   encodePingPayload,
   encodePongPayload,
   encodePreKeyUploadPayload,
+  encodeRtcConfigRequestPayload,
   encodeRtcSignalPayload,
   MsgAckStatus,
   RtcSignalSubtype,
   type Frame,
   type PreKeyPayload,
+  type RtcConfigPayload,
 } from '../protocol';
 import type { PublicIdentityBundle } from '../workers/vaultService';
 
@@ -133,6 +136,12 @@ interface PendingFetch {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface PendingRtcConfig {
+  resolve: (payload: RtcConfigPayload) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 interface PendingPing {
   atMs: number;
   resolve?: (rttMs: number) => void;
@@ -193,6 +202,7 @@ export class WsClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pendingFetches = new Map<string, PendingFetch>();
+  private pendingRtcConfigs = new Map<string, PendingRtcConfig>();
   private pendingPings = new Map<string, PendingPing>();
   private deliverChain: Promise<void> = Promise.resolve();
   private wakeCleanup: (() => void) | null = null;
@@ -425,6 +435,39 @@ export class WsClient {
     });
   }
 
+  /**
+   * Request ICE configuration (STUN + short-lived TURN credentials) from
+   * the relay (Prompt 07). Authenticated-only server-side; resolves with
+   * the decoded RTC_CONFIG response correlated by MsgID echo.
+   */
+  requestRtcConfig(timeoutMs = 10_000): Promise<RtcConfigPayload> {
+    if (this.state !== 'connected' || this.socket === null) {
+      return Promise.reject(new Error('transport not connected'));
+    }
+    const msgId = this.randomBytes(16);
+    const msgIdHex = bytesToHex(msgId);
+    return new Promise<RtcConfigPayload>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRtcConfigs.delete(msgIdHex);
+        reject(new Error('rtc config request timed out'));
+      }, timeoutMs);
+      this.pendingRtcConfigs.set(msgIdHex, { resolve, reject, timer });
+      const frame: Frame = {
+        version: PROTOCOL_VERSION,
+        type: FrameType.RtcConfig,
+        msgId,
+        targetDeviceId: ZERO_DEVICE_ID.slice(),
+        timestampMs: BigInt(this.now()),
+        payload: encodeRtcConfigRequestPayload(),
+      };
+      if (!this.sendFrameBytes(encodeFrame(frame))) {
+        clearTimeout(timer);
+        this.pendingRtcConfigs.delete(msgIdHex);
+        reject(new Error('transport not connected'));
+      }
+    });
+  }
+
   /** Send one PING now and resolve with the measured RTT on its PONG. */
   measureRtt(timeoutMs = 10_000): Promise<number> {
     if (this.state !== 'connected' || this.socket === null) {
@@ -530,6 +573,11 @@ export class WsClient {
       pending.reject(error);
     }
     this.pendingFetches.clear();
+    for (const pending of this.pendingRtcConfigs.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pendingRtcConfigs.clear();
     this.pendingPings.clear();
   }
 
@@ -642,6 +690,24 @@ export class WsClient {
           pendingFetch.reject(new Error(reason));
         }
         this.onErrorFrame?.(code, reason, key);
+        return;
+      }
+      case FrameType.RtcConfig: {
+        const key = bytesToHex(frame.msgId);
+        const pending = this.pendingRtcConfigs.get(key);
+        if (pending === undefined) return;
+        this.pendingRtcConfigs.delete(key);
+        clearTimeout(pending.timer);
+        try {
+          const decoded = decodeRtcConfigPayload(frame.payload);
+          if (decoded.isRequest) {
+            pending.reject(new Error('invalid RTC_CONFIG response'));
+          } else {
+            pending.resolve(decoded);
+          }
+        } catch {
+          pending.reject(new Error('invalid RTC_CONFIG response'));
+        }
         return;
       }
       case FrameType.RtcSignal: {

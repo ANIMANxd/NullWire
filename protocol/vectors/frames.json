@@ -314,6 +314,47 @@
         "code": 7,
         "reason": ""
       }
+    },
+    {
+      "name": "rtc_config_request",
+      "frameType": "RTC_CONFIG",
+      "version": 1,
+      "msgIdHex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
+      "targetDeviceIdHex": "00000000000000000000000000000000",
+      "timestampMs": 1735689600021,
+      "payloadHex": "",
+      "frameHex": "010fa1a2a3a4a5a6a7a8a9aaabacadaeafb000000000000000000000000000000000000001941f297c1500000000",
+      "payload": {
+        "servers": [],
+        "ttlSeconds": 0,
+        "isRequest": true
+      }
+    },
+    {
+      "name": "rtc_config_response",
+      "frameType": "RTC_CONFIG",
+      "version": 1,
+      "msgIdHex": "b2b3b4b5b6b7b8b9babbbcbdbebfc0c1",
+      "targetDeviceIdHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "timestampMs": 1735689600022,
+      "payloadHex": "0002001c7374756e3a7374756e2e6c2e676f6f676c652e636f6d3a31393330320000000000297475726e3a72656c61792e6578616d706c652e636f6d3a333437383f7472616e73706f72743d7564700013313733353732333230303a6465766963652d3100246447567a6443316a636d566b5a573530615746734c584e705a323568644856795a513d3d0000a8c0",
+      "frameHex": "010fb2b3b4b5b6b7b8b9babbbcbdbebfc0c1a0a1a2a3a4a5a6a7a8a9aaabacadaeaf000001941f297c160000008e0002001c7374756e3a7374756e2e6c2e676f6f676c652e636f6d3a31393330320000000000297475726e3a72656c61792e6578616d706c652e636f6d3a333437383f7472616e73706f72743d7564700013313733353732333230303a6465766963652d3100246447567a6443316a636d566b5a573530615746734c584e705a323568644856795a513d3d0000a8c0",
+      "payload": {
+        "servers": [
+          {
+            "url": "stun:stun.l.google.com:19302",
+            "username": "",
+            "credential": ""
+          },
+          {
+            "url": "turn:relay.example.com:3478?transport=udp",
+            "username": "1735723200:device-1",
+            "credential": "dGVzdC1jcmVkZW50aWFsLXNpZ25hdHVyZQ=="
+          }
+        ],
+        "ttlSeconds": 43200,
+        "isRequest": false
+      }
     }
   ],
   "malformed": [
@@ -526,6 +567,13 @@
       "stage": "payload",
       "frameHex": "010e2122232425262728292a2b2c2d2e2f3000000000000000000000000000000000000001941f297c000000000c00076261641f726561736f6e",
       "expectError": "invalid ERROR reason encoding"
+    },
+    {
+      "name": "rtc_config_truncated",
+      "description": "RTC_CONFIG response truncated inside the first server URL",
+      "stage": "payload",
+      "frameHex": "010fc3c4c5c6c7c8c9cacbcccdcecfd0d1d2a0a1a2a3a4a5a6a7a8a9aaabacadaeaf000001941f297c17000000190002001b7374756e3a7374756e2e6c2e676f6f676c652e636f",
+      "expectError": "invalid payload length for RTC_CONFIG"
     }
   ]
 }

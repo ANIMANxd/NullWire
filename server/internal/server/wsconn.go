@@ -98,6 +98,8 @@ func (c *wsConn) pump() {
 		select {
 		case frameBytes := <-c.out:
 			if err := c.writeFrame(frameBytes); err != nil {
+				clear(frameBytes)
+				c.discardQueued()
 				c.Close()
 				_ = c.ws.CloseNow()
 				return
@@ -118,11 +120,27 @@ func (c *wsConn) writeFrame(frameBytes []byte) error {
 	return c.ws.Write(ctx, websocket.MessageBinary, frameBytes)
 }
 
+// discardQueued zeroes and drops any frames still queued when the pump
+// exits abnormally (write failure), matching the mailbox wipe discipline
+// for ciphertext buffers that will never be delivered.
+func (c *wsConn) discardQueued() {
+	for {
+		select {
+		case frameBytes := <-c.out:
+			clear(frameBytes)
+		default:
+			return
+		}
+	}
+}
+
 func (c *wsConn) drainAndClose() {
 	for {
 		select {
 		case frameBytes := <-c.out:
 			if err := c.writeFrame(frameBytes); err != nil {
+				clear(frameBytes)
+				c.discardQueued()
 				_ = c.ws.CloseNow()
 				return
 			}

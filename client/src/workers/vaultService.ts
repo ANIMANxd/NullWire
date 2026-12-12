@@ -192,8 +192,28 @@ export class VaultService {
   readonly mediaStore: MediaStore;
   private masterKey: Uint8Array;
   private sessions = new Map<string, RatchetSession>();
+  /** Per-peer serialization chains for ratchet operations (audit fix:
+   * concurrent encrypt/decrypt RPCs interleaved at awaits could read the
+   * same chain key and emit duplicate header counts). */
+  private sessionChains = new Map<string, Promise<void>>();
   /** In-memory-only P2P file-transfer chunk sessions, keyed by fileId hex. */
   private fileTransferSessions = new Map<string, FileTransferSessionState>();
+
+  private withSessionLock<T>(peerDeviceIdHex: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionChains.get(peerDeviceIdHex) ?? Promise.resolve();
+    const result = prev.then(fn, fn);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionChains.set(peerDeviceIdHex, tail);
+    void tail.then(() => {
+      if (this.sessionChains.get(peerDeviceIdHex) === tail) {
+        this.sessionChains.delete(peerDeviceIdHex);
+      }
+    });
+    return result;
+  }
 
   constructor(db: VaultDatabase, mediaStore: MediaStore, masterKey: Uint8Array) {
     assertLength(masterKey, 32, 'vault master key');
@@ -224,6 +244,7 @@ export class VaultService {
       memzero(state.key);
     }
     this.fileTransferSessions.clear();
+    this.sessionChains.clear();
     this.mediaStore.close();
     await this.db.close();
     memzero(this.masterKey);
@@ -384,27 +405,17 @@ export class VaultService {
       case 'mediaHas':
         return { ok: await this.mediaStore.has(reqString(p, 'hashHex')) };
       case 'initiateSession':
-        return this.initiateSession(p);
+        return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.initiateSession(p));
       case 'respondSession':
-        return this.respondSession(p);
-      case 'encryptMessage': {
-        const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
-        const session = await this.sessionFor(peerDeviceIdHex);
-        const envelope = await encryptMessage(session, hexField(p, 'plaintextHex'));
-        await this.persistSession(peerDeviceIdHex, session);
-        return { envelopeHex: bytesToHex(envelope) };
-      }
-      case 'decryptMessage': {
-        const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
-        const session = await this.sessionFor(peerDeviceIdHex);
-        const plaintext = await decryptMessage(session, hexField(p, 'envelopeHex'));
-        await this.persistSession(peerDeviceIdHex, session);
-        return { plaintextHex: bytesToHex(plaintext) };
-      }
+        return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.respondSession(p));
+      case 'encryptMessage':
+        return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.encryptMessageRpc(p));
+      case 'decryptMessage':
+        return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.decryptMessageRpc(p));
       case 'encryptMediaMessage':
-        return this.encryptMediaMessage(p);
+        return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.encryptMediaMessage(p));
       case 'decryptMediaMessage':
-        return this.decryptMediaMessage(p);
+        return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.decryptMediaMessage(p));
       case 'hashData': {
         const data = hexField(p, 'dataHex');
         return { hashHex: bytesToHex(await mediaContentHash(data)) };
@@ -584,6 +595,22 @@ export class VaultService {
       throw new Error('vault: unknown file transfer session');
     }
     return state;
+  }
+
+  private async encryptMessageRpc(p: Record<string, unknown>): Promise<unknown> {
+    const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+    const session = await this.sessionFor(peerDeviceIdHex);
+    const envelope = await encryptMessage(session, hexField(p, 'plaintextHex'));
+    await this.persistSession(peerDeviceIdHex, session);
+    return { envelopeHex: bytesToHex(envelope) };
+  }
+
+  private async decryptMessageRpc(p: Record<string, unknown>): Promise<unknown> {
+    const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+    const session = await this.sessionFor(peerDeviceIdHex);
+    const plaintext = await decryptMessage(session, hexField(p, 'envelopeHex'));
+    await this.persistSession(peerDeviceIdHex, session);
+    return { plaintextHex: bytesToHex(plaintext) };
   }
 
   /**

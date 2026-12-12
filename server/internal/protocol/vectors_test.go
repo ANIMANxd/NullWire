@@ -200,6 +200,12 @@ func encodePayloadForType(t *testing.T, ft protocol.FrameType, f protocol.Frame)
 			t.Fatal(e)
 		}
 		out, err = protocol.AppendErrorPayload(nil, p)
+	case protocol.FrameTypeRTCConfig:
+		p, e := protocol.DecodeRTCConfigPayload(f.Payload)
+		if e != nil {
+			t.Fatal(e)
+		}
+		out, err = protocol.AppendRTCConfigPayload(nil, p)
 	default:
 		t.Fatalf("no payload encoder for %v", ft)
 	}
@@ -360,6 +366,42 @@ func checkPayloadFields(t *testing.T, v validVector, f protocol.Frame) {
 		if p.Reason != hexField(t, payload, "reason") {
 			t.Fatalf("reason = %q, want %q", p.Reason, payload["reason"])
 		}
+	case protocol.FrameTypeRTCConfig:
+		p, err := protocol.DecodeRTCConfigPayload(f.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRequest, _ := payload["isRequest"].(bool)
+		if p.IsRequest != wantRequest {
+			t.Fatalf("isRequest = %v, want %v", p.IsRequest, wantRequest)
+		}
+		if !wantRequest {
+			if uint64(p.TTLSeconds) != numField(t, payload, "ttlSeconds") {
+				t.Fatalf("ttlSeconds = %d, want %v", p.TTLSeconds, payload["ttlSeconds"])
+			}
+			rawServers, ok := payload["servers"].([]any)
+			if !ok {
+				t.Fatalf("servers missing/not an array: %T", payload["servers"])
+			}
+			if len(p.Servers) != len(rawServers) {
+				t.Fatalf("decoded %d servers, vector expects %d", len(p.Servers), len(rawServers))
+			}
+			for i, raw := range rawServers {
+				entry, ok := raw.(map[string]any)
+				if !ok {
+					t.Fatalf("servers[%d] not an object", i)
+				}
+				if p.Servers[i].URL != hexField(t, entry, "url") {
+					t.Fatalf("servers[%d].url = %q, want %q", i, p.Servers[i].URL, entry["url"])
+				}
+				if p.Servers[i].Username != hexField(t, entry, "username") {
+					t.Fatalf("servers[%d].username = %q, want %q", i, p.Servers[i].Username, entry["username"])
+				}
+				if p.Servers[i].Credential != hexField(t, entry, "credential") {
+					t.Fatalf("servers[%d].credential mismatch", i)
+				}
+			}
+		}
 	default:
 		t.Fatalf("unhandled frame type %v", f.Type)
 	}
@@ -418,7 +460,7 @@ func TestGoldenVectorsValid(t *testing.T) {
 		})
 	}
 	// Every FrameType in the §3 registry must have at least one vector.
-	for ft := protocol.FrameTypeAuthChallenge; ft <= protocol.FrameTypeError; ft++ {
+	for ft := protocol.FrameTypeAuthChallenge; ft <= protocol.FrameTypeRTCConfig; ft++ {
 		if !seenTypes[ft] {
 			t.Errorf("no valid vector for frame type %s", ft)
 		}

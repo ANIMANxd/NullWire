@@ -34,7 +34,20 @@ func (c *ackRouteCache) remember(msgID, sender [16]byte) {
 	}
 	c.byMsg[msgID] = sender
 	c.order = append(c.order, msgID)
-	for len(c.byMsg) > c.maxRoutes {
+	// lookupAndForget removes map entries but leaves IDs in order, so an
+	// ACK-heavy workload (map stays under the cap) would grow order
+	// without bound. Compact once it drifts past ~2× the cap, keeping
+	// only live entries in FIFO order.
+	if len(c.order) > 2*c.maxRoutes+64 {
+		live := c.order[:0]
+		for _, id := range c.order {
+			if _, ok := c.byMsg[id]; ok {
+				live = append(live, id)
+			}
+		}
+		c.order = live
+	}
+	for len(c.byMsg) > c.maxRoutes && len(c.order) > 0 {
 		oldest := c.order[0]
 		c.order = c.order[1:]
 		delete(c.byMsg, oldest)

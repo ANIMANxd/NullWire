@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 
 	"github.com/coder/websocket"
@@ -172,6 +173,51 @@ func (s *Server) handleWS(c *websocket.Conn) {
 	}
 }
 
+// handleRTCConfig answers an authenticated RTC_CONFIG request (empty
+// payload) with ICE servers + short-lived TURN credentials for this
+// device. Dispatch only runs post-auth, so credential material never
+// reaches unauthenticated sockets. Provider failures degrade to a
+// non-fatal INTERNAL_ERROR reply (clients fall back to STUN).
+func (s *Server) handleRTCConfig(conn *wsConn, f *protocol.Frame) error {
+	p, err := protocol.DecodeRTCConfigPayload(f.Payload)
+	if err != nil {
+		return s.fatalMalformed(conn, f.MsgID)
+	}
+	if !p.IsRequest {
+		// Response-shaped payloads from clients are a direction violation.
+		return s.fatalMalformed(conn, f.MsgID)
+	}
+	servers, ttl, err := s.turns.IceServersFor(conn.ctx, hex.EncodeToString(conn.deviceID[:]))
+	if err != nil {
+		conn.Send(s.errorFrameBytes(errCodeInternal, "internal error", f.MsgID))
+		return nil
+	}
+	converted := make([]protocol.RTCConfigServer, 0, len(servers))
+	for _, srv := range servers {
+		converted = append(converted, protocol.RTCConfigServer{
+			URL:        srv.URL,
+			Username:   srv.Username,
+			Credential: srv.Credential,
+		})
+	}
+	payload, err := protocol.AppendRTCConfigPayload(nil, protocol.RTCConfigPayload{
+		Servers:    converted,
+		TTLSeconds: uint32(ttl.Seconds()),
+	})
+	if err != nil {
+		conn.Send(s.errorFrameBytes(errCodeInternal, "internal error", f.MsgID))
+		return nil
+	}
+	return s.sendFrame(conn, &protocol.Frame{
+		Version:        protocol.Version1,
+		Type:           protocol.FrameTypeRTCConfig,
+		MsgID:          f.MsgID,
+		TargetDeviceID: conn.deviceID,
+		TimestampMs:    s.nowMs(),
+		Payload:        payload,
+	})
+}
+
 // directError writes an ERROR frame directly (pre-auth, sole writer).
 func (s *Server) directError(c *websocket.Conn, ctx context.Context, code uint16, reason string, echo [16]byte) {
 	if b := s.errorFrameBytes(code, reason, echo); b != nil {
@@ -222,6 +268,8 @@ func (s *Server) dispatch(conn *wsConn, f *protocol.Frame) error {
 		return s.handlePreKeyFetch(conn, f)
 	case protocol.FrameTypeRTCSignal:
 		return s.handleRTCSignal(conn, f)
+	case protocol.FrameTypeRTCConfig:
+		return s.handleRTCConfig(conn, f)
 	case protocol.FrameTypePushRegister:
 		if _, err := protocol.DecodePushRegisterPayload(f.Payload); err != nil {
 			return s.fatalMalformed(conn, f.MsgID)

@@ -20,7 +20,8 @@ import { encodeContactCard, parseContactCard, type ContactCard } from './contact
 import { INVITE_TOKEN_RE, WsClient, normalizeWsUrl, type ConnectionState, type WsSocketLike } from '../transport/wsClient';
 import { createVaultWorker, type VaultClient } from '../workers/vaultClient';
 import { createMediaWorker, type MediaImageProcessor } from '../workers/mediaClient';
-import { RtcFileTransferManager, type PeerConnectionLike, type TransferSnapshot, type TransferState } from '../rtc/fileTransfer';
+import { RtcFileTransferManager, SIGNAL_ROUTE_CALL, type PeerConnectionLike, type TransferSnapshot, type TransferState } from '../rtc/fileTransfer';
+import { CallManager, type AudioOutputDevice, type CallPeerConnectionLike, type CallSnapshot } from '../rtc/callManager';
 import type { PublicIdentityBundle } from '../workers/vaultService';
 import type { ContactRecord, ConversationRecord, MessageRecord } from '../storage/db';
 
@@ -75,6 +76,7 @@ export interface ChatStoreOptions {
   /** Media compression client (tests); lazily spawned on first image otherwise. */
   mediaClient?: MediaImageProcessor;
   peerConnectionFactory?: () => PeerConnectionLike;
+  callPeerConnectionFactory?: (iceServers: RTCIceServer[]) => CallPeerConnectionLike;
 }
 
 export interface VoiceNoteInfo {
@@ -163,12 +165,19 @@ export class ChatStore {
   /** Live large-file transfer snapshots by transferId (Prompt 06). */
   transfers = $state<Record<string, TransferSnapshot>>({});
 
+  /** Current/last call snapshot for the CallOverlay (Prompt 07). */
+  call = $state<CallSnapshot | null>(null);
+  localStream = $state<MediaStream | null>(null);
+  remoteStream = $state<MediaStream | null>(null);
+  audioOutputs = $state<AudioOutputDevice[]>([]);
+
   private readonly options: ChatStoreOptions;
   private vault: VaultClient | null = null;
   private transport: WsClient | null = null;
   private messaging: MessagingService | null = null;
   private mediaClient: MediaImageProcessor | null = null;
   private fileTransfers: RtcFileTransferManager | null = null;
+  private callManager: CallManager | null = null;
   private lastTs = 0;
   private booted = false;
 
@@ -261,6 +270,27 @@ export class ChatStore {
         sendMedia: async (peer, msgId, outer) =>
           this.fileTransfers?.sendMedia(peer, msgId, outer) ?? false,
       };
+      this.callManager = new CallManager({
+        signaling: {
+          encryptSignal: (peer, pt) => (this.messaging as MessagingService).encryptOuter(peer, pt),
+          decryptSignal: (peer, outer) => (this.messaging as MessagingService).decryptOuter(peer, outer),
+        },
+        transport: this.transport,
+        ownDeviceIdHex: own.deviceIdHex,
+        peerConnectionFactory: this.options.callPeerConnectionFactory,
+        callbacks: {
+          onChange: (snap) => {
+            const title = this.conversations.find((c) => c.peerDeviceIdHex === snap.peerHex)?.title;
+            this.call = title !== undefined ? { ...snap, peerName: title } : snap;
+          },
+          onLocalStream: (stream) => {
+            this.localStream = stream as unknown as MediaStream | null;
+          },
+          onRemoteStream: (stream) => {
+            this.remoteStream = stream as unknown as MediaStream | null;
+          },
+        },
+      });
 
       await this.refreshConversations();
 
@@ -289,7 +319,13 @@ export class ChatStore {
       this.rttMs = ms;
     };
     transport.onRtcSignal = async (event) => {
-      await this.fileTransfers?.handleSignal(event.payload);
+      // Route by the app-layer byte after the 16B sender hint so exactly
+      // one manager ratchet-decrypts each signaling payload.
+      if (event.payload.length > 16 && (event.payload[16] ?? 0) === SIGNAL_ROUTE_CALL) {
+        await this.callManager?.handleSignal(event.payload);
+      } else {
+        await this.fileTransfers?.handleSignal(event.payload);
+      }
     };
     transport.onErrorFrame = (code, _reason, msgIdHex) => {
       if (code === 0x0001) {
@@ -803,6 +839,73 @@ export class ChatStore {
     await this.refreshConversations();
   }
 
+  // --- calls (Prompt 07) ----------------------------------------------------
+
+  async startVoiceCall(): Promise<void> {
+    await this.startCallWith(false);
+  }
+
+  async startVideoCall(): Promise<void> {
+    await this.startCallWith(true);
+  }
+
+  private async startCallWith(video: boolean): Promise<void> {
+    const peerHex = this.activeConversationId;
+    if (peerHex === null || this.callManager === null) return;
+    try {
+      await this.callManager.startCall(peerHex, {
+        video,
+        peerName: this.activeConversation?.title ?? peerHex,
+      });
+    } catch {
+      this.errorMessage = 'Could not start the call. Check camera/microphone permissions and the relay connection.';
+    }
+  }
+
+  async acceptCall(video: boolean): Promise<void> {
+    try {
+      await this.callManager?.acceptCall(video);
+    } catch {
+      this.errorMessage = 'Could not join the call. Check camera/microphone permissions.';
+    }
+  }
+
+  declineCall(): void {
+    this.callManager?.declineCall();
+  }
+
+  endActiveCall(): void {
+    this.callManager?.endCall('hangup');
+  }
+
+  dismissCall(): void {
+    this.call = null;
+  }
+
+  toggleCallMute(): void {
+    this.callManager?.toggleMute();
+  }
+
+  toggleCallCamera(): void {
+    void this.callManager?.toggleCamera().catch(() => {
+      this.errorMessage = 'Could not toggle the camera.';
+    });
+  }
+
+  flipCallCamera(): void {
+    void this.callManager?.switchCamera().catch(() => {
+      this.errorMessage = 'Could not switch camera.';
+    });
+  }
+
+  async refreshAudioOutputs(): Promise<void> {
+    this.audioOutputs = (await this.callManager?.listAudioOutputs()) ?? [];
+  }
+
+  setCallAudioOutput(deviceId: string): void {
+    this.callManager?.setAudioOutput(deviceId);
+  }
+
   async cancelTransfer(transferId: string): Promise<void> {
     await this.fileTransfers?.cancel(transferId);
   }
@@ -859,7 +962,24 @@ export class ChatStore {
     });
   }
 
-  private async applyTransferSnapshot(snap: TransferSnapshot): Promise<void> {
+  private transferChains = new Map<string, Promise<void>>();
+
+  /** Serialize snapshot application per transfer so progress bursts cannot
+   * write stale DB state after a later state (e.g. complete) lands. */
+  private applyTransferSnapshot(snap: TransferSnapshot): Promise<void> {
+    const prev = this.transferChains.get(snap.transferId) ?? Promise.resolve();
+    const run = prev.then(() => this.applyTransferSnapshotInternal(snap));
+    const tail = run.catch(() => undefined);
+    this.transferChains.set(snap.transferId, tail);
+    void tail.then(() => {
+      if (this.transferChains.get(snap.transferId) === tail) {
+        this.transferChains.delete(snap.transferId);
+      }
+    });
+    return run;
+  }
+
+  private async applyTransferSnapshotInternal(snap: TransferSnapshot): Promise<void> {
     const prev = this.transfers[snap.transferId];
     this.transfers = { ...this.transfers, [snap.transferId]: snap };
     // Reflect progress/state on the visible message row, if loaded.
@@ -966,6 +1086,7 @@ export class ChatStore {
 
   /** Test/lifecycle helper: stop transport, transfers, and media worker. */
   close(): void {
+    this.callManager?.close();
     this.fileTransfers?.close();
     this.transport?.close();
     const media = this.mediaClient as MediaImageProcessor & { close?: () => void };

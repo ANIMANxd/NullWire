@@ -13,6 +13,14 @@
 //	NULLWIRE_INVITE_SECRET    HMAC secret for offline invite tokens
 //	NULLWIRE_ADDR             listen address (default 127.0.0.1:8080)
 //	NULLWIRE_STATIC_DIR       optional SPA directory to serve read-only
+//	NULLWIRE_TURN_SECRET      HMAC secret for embedded TURN credentials
+//	                          (falls back to NULLWIRE_INVITE_SECRET)
+//	NULLWIRE_TURN_ADDR        embedded TURN UDP listen address (default :3478)
+//	NULLWIRE_TURN_ADVERTISE   host:port advertised to clients instead of the bind
+//	NULLWIRE_CF_TURN_TOKEN_ID / NULLWIRE_CF_TURN_API_TOKEN
+//	                          Cloudflare Realtime TURN account + API token
+//	NULLWIRE_CF_TURN_MONTHLY_LIMIT
+//	                          Cloudflare generation quota/month (default 100000)
 //
 // The "invite" subcommand mints a signed, expiring, single-use invite
 // token (prints only the token, hex, to stdout) using
@@ -30,6 +38,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -37,6 +46,7 @@ import (
 	"nullwire/server/internal/hub"
 	"nullwire/server/internal/mailbox"
 	"nullwire/server/internal/server"
+	"nullwire/server/internal/turn"
 )
 
 func main() {
@@ -68,6 +78,10 @@ func runServe(args []string, getenv func(string) string, logger *log.Logger) int
 	fs.SetOutput(logger.Writer())
 	addr := fs.String("addr", getenv("NULLWIRE_ADDR"), "listen address HOST:PORT")
 	staticDir := fs.String("static-dir", getenv("NULLWIRE_STATIC_DIR"), "optional SPA directory to serve read-only")
+	enableTurn := fs.Bool("enable-turn", false, "embed a Pion TURN server in this binary")
+	turnAddr := fs.String("turn-addr", getenv("NULLWIRE_TURN_ADDR"), "embedded TURN UDP address HOST:PORT (default 0.0.0.0:3478)")
+	turnAdvertise := fs.String("turn-advertise", getenv("NULLWIRE_TURN_ADVERTISE"), "TURN host:port advertised to clients (NAT setups)")
+	turnSecretFlag := fs.String("turn-secret", "", "HMAC secret for embedded TURN credentials (env NULLWIRE_TURN_SECRET, else invite secret)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -87,12 +101,63 @@ func runServe(args []string, getenv func(string) string, logger *log.Logger) int
 		fmt.Fprintln(logger.Writer(), "nullwire-relay: warning: no allowlist keys and no invite secret configured; no device can authenticate")
 	}
 
+	// TURN provider assembly: embedded (flag) and/or Cloudflare (env),
+	// combined when both are configured; nil = STUN-only defaults.
+	var turnProviders []turn.Provider
+	if *enableTurn {
+		secret := *turnSecretFlag
+		if secret == "" {
+			secret = getenv("NULLWIRE_TURN_SECRET")
+		}
+		if secret == "" {
+			secret = inviteSecret
+		}
+		if secret == "" {
+			fmt.Fprintln(logger.Writer(), "nullwire-relay: --enable-turn needs a TURN/invite secret; embedded TURN disabled")
+		} else {
+			listenAddr := *turnAddr
+			if listenAddr == "" {
+				listenAddr = "0.0.0.0:3478"
+			}
+			turnProviders = append(turnProviders, turn.NewEmbeddedProvider(turn.EmbeddedConfig{
+				Addr:          listenAddr,
+				Secret:        secret,
+				AdvertiseAddr: *turnAdvertise,
+			}))
+		}
+	}
+	if cfTokenID := getenv("NULLWIRE_CF_TURN_TOKEN_ID"); cfTokenID != "" {
+		if cfToken := getenv("NULLWIRE_CF_TURN_API_TOKEN"); cfToken != "" {
+			monthlyLimit := 0
+			if raw := getenv("NULLWIRE_CF_TURN_MONTHLY_LIMIT"); raw != "" {
+				if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+					monthlyLimit = parsed
+				}
+			}
+			turnProviders = append(turnProviders, turn.NewCloudflareProvider(turn.CloudflareConfig{
+				TokenID:      cfTokenID,
+				APIToken:     cfToken,
+				MonthlyLimit: monthlyLimit,
+			}))
+		}
+	}
+	var turnProvider turn.Provider
+	switch len(turnProviders) {
+	case 0:
+		// leave nil: server defaults to STUN-only
+	case 1:
+		turnProvider = turnProviders[0]
+	default:
+		turnProvider = turn.NewCombinedProvider(turnProviders...)
+	}
+
 	cfg := server.Config{
 		Addr:      *addr,
 		StaticDir: *staticDir,
 		Mailbox:   mailbox.DefaultConfig(),
 		Logger:    logger,
 	}
+	cfg.TurnProvider = turnProvider
 	srv := server.New(cfg,
 		auth.NewVerifier(allowlist, auth.NewInviteRedeemer([]byte(inviteSecret))),
 		hub.NewRegistry(),
