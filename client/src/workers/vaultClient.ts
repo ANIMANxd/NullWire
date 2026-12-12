@@ -22,6 +22,16 @@ import type {
   OutboxRecord,
 } from '../storage/db';
 import type { PublicIdentityBundle } from './vaultService';
+import type { MediaHeaderMeta } from '../transport/mediaEnvelope';
+
+export type { MediaHeaderMeta };
+
+export interface DecryptedMediaMessage {
+  plaintext: Uint8Array;
+  totalSize: number;
+  thumbnail: Uint8Array | null;
+  meta: MediaHeaderMeta;
+}
 
 export interface VaultPort {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -303,6 +313,103 @@ export class VaultClient {
       envelopeHex: Array.from(envelope, (b) => b.toString(16).padStart(2, '0')).join(''),
     });
     return hexToBytes(result.plaintextHex);
+  }
+
+  private static toHex(bytes: Uint8Array): string {
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  /** Small-lane media: per-file key generated + sealed entirely in-worker. */
+  async encryptMediaMessage(
+    peerDeviceIdHex: string,
+    data: Uint8Array,
+    meta: MediaHeaderMeta,
+    thumbnail: Uint8Array | null = null,
+  ): Promise<{ headerEnvelope: Uint8Array; chunks: Uint8Array[] }> {
+    const result = await this.call<{ headerEnvelopeHex: string; chunksHex: string[] }>('encryptMediaMessage', {
+      peerDeviceIdHex,
+      dataHex: VaultClient.toHex(data),
+      meta,
+      ...(thumbnail !== null ? { thumbnailHex: VaultClient.toHex(thumbnail) } : {}),
+    });
+    return {
+      headerEnvelope: hexToBytes(result.headerEnvelopeHex),
+      chunks: result.chunksHex.map((hex) => hexToBytes(hex)),
+    };
+  }
+
+  async decryptMediaMessage(
+    peerDeviceIdHex: string,
+    headerEnvelope: Uint8Array,
+    chunks: readonly Uint8Array[],
+  ): Promise<DecryptedMediaMessage> {
+    const result = await this.call<{
+      plaintextHex: string;
+      totalSize: number;
+      thumbnailHex: string | null;
+      meta: MediaHeaderMeta;
+    }>('decryptMediaMessage', {
+      peerDeviceIdHex,
+      headerEnvelopeHex: VaultClient.toHex(headerEnvelope),
+      chunksHex: chunks.map((c) => VaultClient.toHex(c)),
+    });
+    return {
+      plaintext: hexToBytes(result.plaintextHex),
+      totalSize: result.totalSize,
+      thumbnail: result.thumbnailHex === null ? null : hexToBytes(result.thumbnailHex),
+      meta: result.meta,
+    };
+  }
+
+  /** BLAKE2b-256 of `data`, computed in-worker. */
+  async hashData(data: Uint8Array): Promise<Uint8Array> {
+    const result = await this.call<{ hashHex: string }>('hashData', { dataHex: VaultClient.toHex(data) });
+    return hexToBytes(result.hashHex);
+  }
+
+  /** Begin a P2P sender file session (worker generates key + fileId). */
+  async fileTransferInit(contentHash: Uint8Array, chunkCount: number): Promise<{ fileId: Uint8Array; key: Uint8Array }> {
+    const result = await this.call<{ fileIdHex: string; keyHex: string }>('fileTransferInit', {
+      contentHashHex: VaultClient.toHex(contentHash),
+      chunkCount,
+    });
+    return { fileId: hexToBytes(result.fileIdHex), key: hexToBytes(result.keyHex) };
+  }
+
+  async fileTransferReceiveInit(input: {
+    fileId: Uint8Array;
+    key: Uint8Array;
+    contentHash: Uint8Array;
+    chunkCount: number;
+  }): Promise<void> {
+    await this.call('fileTransferReceiveInit', {
+      fileIdHex: VaultClient.toHex(input.fileId),
+      keyHex: VaultClient.toHex(input.key),
+      contentHashHex: VaultClient.toHex(input.contentHash),
+      chunkCount: input.chunkCount,
+    });
+  }
+
+  async encryptFileChunk(fileId: Uint8Array, index: number, data: Uint8Array): Promise<Uint8Array> {
+    const result = await this.call<{ chunkHex: string }>('encryptFileChunk', {
+      fileIdHex: VaultClient.toHex(fileId),
+      index,
+      dataHex: VaultClient.toHex(data),
+    });
+    return hexToBytes(result.chunkHex);
+  }
+
+  async decryptFileChunk(fileId: Uint8Array, index: number, chunk: Uint8Array): Promise<Uint8Array> {
+    const result = await this.call<{ plaintextHex: string }>('decryptFileChunk', {
+      fileIdHex: VaultClient.toHex(fileId),
+      index,
+      chunkHex: VaultClient.toHex(chunk),
+    });
+    return hexToBytes(result.plaintextHex);
+  }
+
+  async fileTransferEnd(fileId: Uint8Array): Promise<void> {
+    await this.call('fileTransferEnd', { fileIdHex: VaultClient.toHex(fileId) }).catch(() => undefined);
   }
 }
 

@@ -200,6 +200,138 @@ describe('VaultService identity + sessions (worker-owned keys)', () => {
     await bob.close();
   });
 
+  it('encryptMediaMessage/decryptMediaMessage round-trip + chunk tamper fails', async () => {
+    const alice = await makeService(ALICE_KEY, new MemoryBackend(), new MemoryMediaBackend());
+    const bob = await makeService(BOB_KEY, new MemoryBackend(), new MemoryMediaBackend());
+    const aliceBundle = (await alice.handle('generateIdentity', {})) as {
+      deviceIdHex: string; x25519PublicKeyHex: string; ed25519PublicKeyHex: string;
+    };
+    const bobBundle = (await bob.handle('generateIdentity', {})) as {
+      deviceIdHex: string; ed25519PublicKeyHex: string; x25519PublicKeyHex: string;
+      signedPreKeyPublicKeyHex: string; signedPreKeySignatureHex: string;
+      oneTimePreKeys: Array<{ keyIdHex: string; publicKeyHex: string }>;
+    };
+    const initiated = (await alice.handle('initiateSession', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      peerBundle: {
+        identityEd25519PublicKeyHex: bobBundle.ed25519PublicKeyHex,
+        identityX25519PublicKeyHex: bobBundle.x25519PublicKeyHex,
+        signedPreKeyPublicKeyHex: bobBundle.signedPreKeyPublicKeyHex,
+        signedPreKeySignatureHex: bobBundle.signedPreKeySignatureHex,
+        oneTimePreKey: bobBundle.oneTimePreKeys[0] ?? null,
+      },
+    })) as { ephemeralPublicKeyHex: string; usedOneTimePreKeyIdHex: string | null };
+    await bob.handle('respondSession', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      ephemeralPublicKeyHex: initiated.ephemeralPublicKeyHex,
+      initiatorIdentityX25519PublicKeyHex: aliceBundle.x25519PublicKeyHex,
+      oneTimePreKeyIdHex: initiated.usedOneTimePreKeyIdHex,
+    });
+
+    const plaintext = utf8Encode('encrypted photo bytes '.repeat(5000)); // >64KiB → multi-chunk
+    const meta = {
+      kind: 'image', filename: 'photo.webp', contentType: 'image/webp',
+      width: 1600, height: 1200, durationMs: 0, peaks: [] as number[],
+    };
+    const enc = (await alice.handle('encryptMediaMessage', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      dataHex: bytesToHex(plaintext),
+      meta,
+      thumbnailHex: bytesToHex(new Uint8Array([1, 2, 3, 4])),
+    })) as { headerEnvelopeHex: string; chunksHex: string[] };
+    expect(enc.chunksHex.length).toBeGreaterThan(1);
+
+    const dec = (await bob.handle('decryptMediaMessage', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      headerEnvelopeHex: enc.headerEnvelopeHex,
+      chunksHex: enc.chunksHex,
+    })) as {
+      plaintextHex: string; totalSize: number; thumbnailHex: string | null;
+      meta: { kind: string; filename: string; width: number };
+    };
+    expect(hexToBytes(dec.plaintextHex)).toEqual(plaintext);
+    expect(dec.totalSize).toBe(plaintext.length);
+    expect(dec.meta).toMatchObject({ kind: 'image', filename: 'photo.webp', width: 1600 });
+    expect(dec.thumbnailHex).toBe('01020304');
+    // Per-file key never crosses the RPC boundary.
+    expect(JSON.stringify(enc)).not.toContain('keyHex');
+
+    // Tampered chunk ciphertext fails authentication on a fresh header
+    // (ratchet headers are single-use, so re-encrypt for the tamper case).
+    const enc2 = (await alice.handle('encryptMediaMessage', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      dataHex: bytesToHex(plaintext),
+      meta,
+    })) as { headerEnvelopeHex: string; chunksHex: string[] };
+    const tampered = enc2.chunksHex.map((c) => c.slice());
+    const first = tampered[0] as string;
+    tampered[0] = `${first.slice(0, -2)}ff`;
+    await expect(bob.handle('decryptMediaMessage', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      headerEnvelopeHex: enc2.headerEnvelopeHex,
+      chunksHex: tampered,
+    })).rejects.toThrowError();
+
+    await alice.close();
+    await bob.close();
+  });
+
+  it('fileTransfer chunk sessions: hashData/init/encrypt/decrypt + tamper', async () => {
+    const alice = await makeService(ALICE_KEY, new MemoryBackend(), new MemoryMediaBackend());
+    await alice.handle('generateIdentity', {});
+    const data = utf8Encode('p2p file chunk payload '.repeat(4000));
+    const chunkSize = 64 * 1024;
+    const chunks: Uint8Array[] = [];
+    for (let off = 0; off < data.length; off += chunkSize) {
+      chunks.push(data.subarray(off, Math.min(data.length, off + chunkSize)));
+    }
+    const { hashHex } = (await alice.handle('hashData', { dataHex: bytesToHex(data) })) as { hashHex: string };
+    const init = (await alice.handle('fileTransferInit', {
+      contentHashHex: hashHex,
+      chunkCount: chunks.length,
+    })) as { fileIdHex: string; keyHex: string };
+    expect(init.fileIdHex).toHaveLength(32);
+    expect(init.keyHex).toHaveLength(64);
+
+    const encrypted: string[] = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const out = (await alice.handle('encryptFileChunk', {
+        fileIdHex: init.fileIdHex,
+        index: i,
+        dataHex: bytesToHex(chunks[i] as Uint8Array),
+      })) as { chunkHex: string };
+      encrypted.push(out.chunkHex);
+    }
+    // Receiver side (same service instance stands in for Bob's worker here).
+    await alice.handle('fileTransferReceiveInit', {
+      fileIdHex: init.fileIdHex,
+      keyHex: init.keyHex,
+      contentHashHex: hashHex,
+      chunkCount: chunks.length,
+    });
+    for (let i = 0; i < chunks.length; i++) {
+      const out = (await alice.handle('decryptFileChunk', {
+        fileIdHex: init.fileIdHex,
+        index: i,
+        chunkHex: encrypted[i] as string,
+      })) as { plaintextHex: string };
+      expect(hexToBytes(out.plaintextHex)).toEqual(chunks[i]);
+    }
+    // Wrong index binds AD → authentication failure.
+    await expect(alice.handle('decryptFileChunk', {
+      fileIdHex: init.fileIdHex,
+      index: 1,
+      chunkHex: encrypted[0] as string,
+    })).rejects.toThrowError('aead: decryption failed');
+    await alice.handle('fileTransferEnd', { fileIdHex: init.fileIdHex });
+    await expect(alice.handle('decryptFileChunk', {
+      fileIdHex: init.fileIdHex,
+      index: 0,
+      chunkHex: encrypted[0] as string,
+    })).rejects.toThrowError('unknown file transfer');
+    await alice.close();
+  });
+
   it('CRUD + media through handle()', async () => {
     const svc = await makeService(ALICE_KEY);
     await svc.handle('putContact', { peerUserId: 'u9', displayName: 'Nine' });

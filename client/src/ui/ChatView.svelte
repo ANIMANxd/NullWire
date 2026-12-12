@@ -3,7 +3,11 @@
 
   import type { ChatStore, UiMessage } from '../state/chatStore.svelte';
   import { formatBubbleTime, initialsOf } from './format';
+  import FileTransferCard from './FileTransferCard.svelte';
   import Icon from './icons/Icon.svelte';
+  import MediaImage from './MediaImage.svelte';
+  import VoiceNotePlayer from './VoiceNotePlayer.svelte';
+  import VoiceRecorder from './VoiceRecorder.svelte';
 
   interface Props {
     store: ChatStore;
@@ -12,6 +16,10 @@
   let { store }: Props = $props();
 
   let draft = $state('');
+  let showAttach = $state(false);
+  let showRecorder = $state(false);
+  let photoInputEl = $state<HTMLInputElement | null>(null);
+  let fileInputEl = $state<HTMLInputElement | null>(null);
   let scrollEl = $state<HTMLElement | null>(null);
   let lastActiveId: string | null = null;
   let lastBottomId: string | null = null;
@@ -63,6 +71,26 @@
     if (text.trim().length === 0) return;
     draft = '';
     void store.sendText(text);
+  }
+
+  function onPhotoPicked(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    showAttach = false;
+    if (file !== undefined) {
+      void store.sendImage(file);
+    }
+  }
+
+  function onFilePicked(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    showAttach = false;
+    if (file !== undefined) {
+      void store.sendFile(file);
+    }
   }
 
   function statusIcon(msg: UiMessage): { name: 'clock' | 'check' | 'check-double' | 'alert'; cls: string; label: string } {
@@ -170,20 +198,57 @@
       {#each store.messages as msg (msg.id)}
         {@const status = statusIcon(msg)}
         <div class="flex {msg.mine ? 'justify-end' : 'justify-start'} [content-visibility:auto]">
-          <div
-            class="flex max-w-[82%] flex-col gap-xs px-md py-sm {msg.mine
-              ? 'rounded-md rounded-tr-sm border border-outline-outgoing bg-bubble-outgoing'
-              : 'rounded-md rounded-tl-sm border border-outline bg-bubble-incoming'}"
-          >
-            <p class="font-body text-body-md break-words whitespace-pre-wrap text-on-surface">{msg.text}</p>
-            <div class="flex items-center justify-end gap-xs">
-              <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">{formatBubbleTime(msg.createdAt)}</span>
+          {#if msg.kind === 'image'}
+            <div
+              class="flex w-72 max-w-[86%] flex-col gap-xs rounded-md p-xs {msg.mine
+                ? 'rounded-tr-sm border border-outline-outgoing bg-bubble-outgoing'
+                : 'rounded-tl-sm border border-outline bg-bubble-incoming'}"
+            >
+              <MediaImage {store} {msg} />
               {#if msg.mine}
-                <Icon name={status.name} size={15} class="{status.cls} shrink-0" />
-                <span class="sr-only">{status.label}</span>
+                <div class="flex items-center justify-end gap-xs px-xs pb-xs">
+                  <Icon name={status.name} size={15} class="{status.cls} shrink-0" />
+                  <span class="sr-only">{status.label}</span>
+                </div>
               {/if}
             </div>
-          </div>
+          {:else if msg.kind === 'voice'}
+            <div
+              class="flex flex-col gap-xs rounded-md px-md py-sm {msg.mine
+                ? 'rounded-tr-sm border border-outline-outgoing bg-bubble-outgoing'
+                : 'rounded-tl-sm border border-outline bg-bubble-incoming'}"
+            >
+              <VoiceNotePlayer {store} {msg} />
+              {#if msg.mine}
+                <div class="flex items-center justify-end gap-xs">
+                  <Icon name={status.name} size={15} class="{status.cls} shrink-0" />
+                  <span class="sr-only">{status.label}</span>
+                </div>
+              {/if}
+            </div>
+          {:else if msg.kind === 'file'}
+            <FileTransferCard
+              {msg}
+              transfer={msg.transferId !== undefined ? store.transfers[msg.transferId] : undefined}
+              onCancel={(id) => void store.cancelTransfer(id)}
+              onRetry={(id) => void store.retryTransfer(id)}
+            />
+          {:else}
+            <div
+              class="flex max-w-[82%] flex-col gap-xs px-md py-sm {msg.mine
+                ? 'rounded-md rounded-tr-sm border border-outline-outgoing bg-bubble-outgoing'
+                : 'rounded-md rounded-tl-sm border border-outline bg-bubble-incoming'}"
+            >
+              <p class="font-body text-body-md break-words whitespace-pre-wrap text-on-surface">{msg.text}</p>
+              <div class="flex items-center justify-end gap-xs">
+                <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">{formatBubbleTime(msg.createdAt)}</span>
+                {#if msg.mine}
+                  <Icon name={status.name} size={15} class="{status.cls} shrink-0" />
+                  <span class="sr-only">{status.label}</span>
+                {/if}
+              </div>
+            </div>
+          {/if}
         </div>
       {/each}
     {/if}
@@ -191,36 +256,94 @@
 
   <!-- Composer -->
   <footer class="border-t border-outline bg-surface px-md py-sm md:border-outline-desktop" style="padding-bottom: max(env(safe-area-inset-bottom), 8px)">
-    <form class="flex items-center gap-sm" onsubmit={submit}>
-      <button
-        type="button"
-        aria-label="Attach encrypted file (coming in a later milestone)"
-        title="Attachments arrive in a later milestone"
-        disabled
-        class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-on-surface-muted opacity-50"
-      >
-        <Icon name="paperclip" size={20} />
-      </button>
-      <div class="flex h-10 flex-1 items-center rounded-full border border-outline bg-surface-elevated px-lg focus-within:border-on-surface-muted">
-        <input
-          type="text"
-          aria-label="Encrypted message"
-          placeholder="Encrypted message..."
-          autocomplete="off"
-          class="w-full border-none bg-transparent p-0 font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:outline-none"
-          bind:value={draft}
-        />
-      </div>
-      <button
-        type="submit"
-        aria-label={draft.trim().length > 0 ? 'Send encrypted message' : 'Voice notes arrive in a later milestone'}
-        disabled={draft.trim().length === 0}
-        class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border transition-colors duration-state-change ease-state-change active:scale-95 disabled:border-outline disabled:bg-surface-elevated disabled:text-on-surface-muted {draft.trim().length > 0
-          ? 'border-primary bg-primary text-on-primary'
-          : ''}"
-      >
-        <Icon name={draft.trim().length > 0 ? 'send' : 'mic'} size={20} />
-      </button>
-    </form>
+    {#if showRecorder}
+      <VoiceRecorder
+        onSend={(info) => {
+          showRecorder = false;
+          void store.sendVoice(info);
+        }}
+        onCancel={() => {
+          showRecorder = false;
+        }}
+      />
+    {:else}
+      {#if showAttach}
+        <div class="grid grid-cols-3 gap-sm pb-sm" role="group" aria-label="Attach encrypted media">
+          <button
+            type="button"
+            onclick={() => photoInputEl?.click()}
+            class="flex flex-col items-center justify-center gap-xs rounded-md border border-outline bg-surface-elevated px-sm py-md text-on-surface transition-colors hover:bg-surface-card active:scale-95"
+          >
+            <Icon name="image" size={22} class="text-primary" />
+            <span class="font-label text-label-sm">Photo</span>
+          </button>
+          <button
+            type="button"
+            onclick={() => {
+              showAttach = false;
+              showRecorder = true;
+            }}
+            class="flex flex-col items-center justify-center gap-xs rounded-md border border-outline bg-surface-elevated px-sm py-md text-on-surface transition-colors hover:bg-surface-card active:scale-95"
+          >
+            <Icon name="mic" size={22} class="text-primary" />
+            <span class="font-label text-label-sm">Voice note</span>
+          </button>
+          <button
+            type="button"
+            onclick={() => fileInputEl?.click()}
+            class="flex flex-col items-center justify-center gap-xs rounded-md border border-outline bg-surface-elevated px-sm py-md text-on-surface transition-colors hover:bg-surface-card active:scale-95"
+          >
+            <Icon name="file" size={22} class="text-primary" />
+            <span class="font-label text-label-sm">File</span>
+          </button>
+        </div>
+      {/if}
+      <form class="flex items-center gap-sm" onsubmit={submit}>
+        <button
+          type="button"
+          aria-label="Attach encrypted photo, voice note, or file"
+          aria-pressed={showAttach}
+          onclick={() => {
+            showAttach = !showAttach;
+          }}
+          class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95 {showAttach ? 'bg-surface-active-row text-on-surface' : ''}"
+        >
+          <Icon name="paperclip" size={20} />
+        </button>
+        <div class="flex h-10 flex-1 items-center rounded-full border border-outline bg-surface-elevated px-lg focus-within:border-on-surface-muted">
+          <input
+            type="text"
+            aria-label="Encrypted message"
+            placeholder="Encrypted message..."
+            autocomplete="off"
+            class="w-full border-none bg-transparent p-0 font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:outline-none"
+            bind:value={draft}
+          />
+        </div>
+        {#if draft.trim().length > 0}
+          <button
+            type="submit"
+            aria-label="Send encrypted message"
+            class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-primary bg-primary text-on-primary transition-colors duration-state-change ease-state-change active:scale-95"
+          >
+            <Icon name="send" size={20} />
+          </button>
+        {:else}
+          <button
+            type="button"
+            aria-label="Record voice note"
+            onclick={() => {
+              showAttach = false;
+              showRecorder = true;
+            }}
+            class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card active:scale-95"
+          >
+            <Icon name="mic" size={20} />
+          </button>
+        {/if}
+      </form>
+      <input bind:this={photoInputEl} type="file" accept="image/*" class="hidden" aria-label="Choose a photo to compress and send" onchange={onPhotoPicked} />
+      <input bind:this={fileInputEl} type="file" class="hidden" aria-label="Choose a file to send" onchange={onFilePicked} />
+    {/if}
   </footer>
 </div>

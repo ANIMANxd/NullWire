@@ -14,7 +14,9 @@
  * the fetched bundle's signed-prekey signature).
  *
  * Layout: version(1B = 0x01) ‖ flags(1B) ‖ [x3dh…] ‖ ratchetEnvelope
- * flags: bit0 = X3DH bootstrap present, bit1 = one-time prekey present.
+ * flags: bit0 = X3DH bootstrap present, bit1 = one-time prekey present,
+ * bit2 (Prompt 06) = payload is a media wire (mediaEnvelope.ts), not a
+ * bare ratchet envelope.
  * x3dh block: ephemeralPub(32) ‖ initiatorX25519Pub(32) ‖
  *             initiatorEd25519Pub(32) ‖ [oneTimePreKeyId(16)]
  */
@@ -24,6 +26,7 @@ import { assertLength, concatBytes } from '../crypto/bytes';
 export const ENVELOPE_VERSION = 0x01;
 const FLAG_X3DH = 0x01;
 const FLAG_OPK = 0x02;
+const FLAG_MEDIA = 0x04;
 const X3DH_BLOCK_BYTES = 96;
 const OPK_ID_BYTES = 16;
 
@@ -38,20 +41,27 @@ export interface X3dhBootstrap {
 export interface ParsedEnvelope {
   x3dh: X3dhBootstrap | null;
   ratchetEnvelope: Uint8Array;
+  /** True when the payload is a media wire rather than a bare ratchet envelope. */
+  media: boolean;
 }
 
 /** Wrap a ratchet envelope, optionally carrying the X3DH bootstrap block. */
-export function buildEnvelope(x3dh: X3dhBootstrap | null, ratchetEnvelope: Uint8Array): Uint8Array {
+export function buildEnvelope(
+  x3dh: X3dhBootstrap | null,
+  ratchetEnvelope: Uint8Array,
+  options: { media?: boolean } = {},
+): Uint8Array {
   if (ratchetEnvelope.length === 0) {
     throw new Error('envelope: empty ratchet envelope');
   }
+  const mediaFlag = options.media === true ? FLAG_MEDIA : 0;
   if (x3dh === null) {
-    return concatBytes(new Uint8Array([ENVELOPE_VERSION, 0]), ratchetEnvelope);
+    return concatBytes(new Uint8Array([ENVELOPE_VERSION, mediaFlag]), ratchetEnvelope);
   }
   assertLength(x3dh.ephemeralPublicKey, 32, 'ephemeralPublicKey');
   assertLength(x3dh.initiatorX25519PublicKey, 32, 'initiatorX25519PublicKey');
   assertLength(x3dh.initiatorEd25519PublicKey, 32, 'initiatorEd25519PublicKey');
-  const flags = FLAG_X3DH | (x3dh.oneTimePreKeyId !== null ? FLAG_OPK : 0);
+  const flags = FLAG_X3DH | (x3dh.oneTimePreKeyId !== null ? FLAG_OPK : 0) | mediaFlag;
   const head = new Uint8Array([ENVELOPE_VERSION, flags]);
   const parts: Uint8Array[] = [
     head,
@@ -76,11 +86,12 @@ export function parseEnvelope(bytes: Uint8Array): ParsedEnvelope {
     throw new Error('envelope: unsupported envelope version');
   }
   const flags = bytes[1] ?? 0;
-  if ((flags & ~(FLAG_X3DH | FLAG_OPK)) !== 0) {
+  if ((flags & ~(FLAG_X3DH | FLAG_OPK | FLAG_MEDIA)) !== 0) {
     throw new Error('envelope: unknown envelope flags');
   }
   const hasX3dh = (flags & FLAG_X3DH) !== 0;
   const hasOpk = (flags & FLAG_OPK) !== 0;
+  const media = (flags & FLAG_MEDIA) !== 0;
   if (hasOpk && !hasX3dh) {
     throw new Error('envelope: one-time prekey flag without X3DH block');
   }
@@ -103,5 +114,5 @@ export function parseEnvelope(bytes: Uint8Array): ParsedEnvelope {
   if (ratchetEnvelope.length === 0) {
     throw new Error('envelope: missing ratchet envelope');
   }
-  return { x3dh, ratchetEnvelope };
+  return { x3dh, ratchetEnvelope, media };
 }

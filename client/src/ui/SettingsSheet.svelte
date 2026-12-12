@@ -59,7 +59,7 @@
     aria-label="Settings"
   >
     <form
-      class="flex max-h-[94dvh] w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg md:max-w-md md:rounded-xl"
+      class="flex max-h-[94dvh] w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg md:max-w-[28rem] md:rounded-xl"
       style="padding-bottom: max(env(safe-area-inset-bottom), 16px)"
       onsubmit={save}
     >

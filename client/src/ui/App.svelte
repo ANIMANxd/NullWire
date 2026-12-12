@@ -48,7 +48,7 @@
   </main>
 {:else if store.phase === 'error' && store.own === null}
   <main class="flex h-full items-center justify-center bg-surface px-lg">
-    <section class="flex max-w-md flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
+    <section class="flex max-w-[28rem] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
       <Icon name="alert" size={24} class="text-danger" />
       <p class="font-body text-body-sm text-on-surface">
         {store.errorMessage ?? 'Something went wrong opening the vault.'}
@@ -134,7 +134,7 @@
   {#if store.errorMessage !== null}
     <div
       role="alert"
-      class="fixed top-3 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 items-center gap-sm rounded-md border border-outline bg-surface-elevated px-md py-sm"
+      class="fixed top-3 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-[28rem] -translate-x-1/2 items-center gap-sm rounded-md border border-outline bg-surface-elevated px-md py-sm"
       style="margin-top: env(safe-area-inset-top)"
     >
       <Icon name="alert" size={16} class="shrink-0 text-warning" />

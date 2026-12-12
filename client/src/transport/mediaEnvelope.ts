@@ -1,0 +1,223 @@
+/**
+ * Small-media wire formats (Prompt 06, dual-lane delivery).
+ *
+ * A small-media message (compressed image / voice note / file ≤ 1.8 MB)
+ * travels as: outer envelope (Prompt 05, media flag set) wrapping a
+ * media wire, which is:
+ *
+ *   u32BE headerEnvelopeLen ‖ headerEnvelope ‖ u16BE chunkCount
+ *     ‖ per chunk: u32BE chunkLen ‖ chunk (nonce(24) ‖ ciphertext)
+ *
+ * `headerEnvelope` is a Double Ratchet envelope (produced/consumed inside
+ * the vault worker) whose plaintext is the binary media header below —
+ * it carries the random per-file media key, so the key itself only ever
+ * travels ratchet-encrypted. Chunks are mediaCrypto chunks (Promp​t 03):
+ * AD binds fileId ‖ index ‖ count ‖ contentHash.
+ *
+ * Media header plaintext layout (all BE):
+ *   magic "NWMD" ‖ version u8 ‖ kind u8 (1=image, 2=voice, 3=file)
+ *   ‖ fileId(16) ‖ key(32) ‖ contentHash(32)
+ *   ‖ totalSize u32 ‖ chunkCount u32
+ *   ‖ filenameLen u16 ‖ filename ‖ contentTypeLen u16 ‖ contentType
+ *   ‖ width u32 ‖ height u32 ‖ durationMs u32
+ *   ‖ peaksCount u16 ‖ peaks (u8 each, 0..255 scaled)
+ *   ‖ thumbnailLen u32 ‖ thumbnail bytes (0 = none)
+ */
+
+import { assertLength, concatBytes, utf8Encode } from '../crypto/bytes';
+
+export type MediaKindName = 'image' | 'voice' | 'file';
+
+const KIND_TO_BYTE: Record<MediaKindName, number> = { image: 1, voice: 2, file: 3 };
+const BYTE_TO_KIND: Record<number, MediaKindName> = { 1: 'image', 2: 'voice', 3: 'file' };
+const MAGIC = utf8Encode('NWMD');
+export const MEDIA_HEADER_VERSION = 1;
+export const MAX_PEAKS = 2048;
+
+export interface MediaHeaderMeta {
+  kind: MediaKindName;
+  filename: string;
+  contentType: string;
+  width: number;
+  height: number;
+  durationMs: number;
+  /** Voice waveform amplitudes, 0..1 floats (stored scaled to u8). */
+  peaks: number[];
+}
+
+export interface MediaHeader extends MediaHeaderMeta {
+  fileId: Uint8Array;
+  key: Uint8Array;
+  contentHash: Uint8Array;
+  totalSize: number;
+  chunkCount: number;
+  thumbnail: Uint8Array | null;
+}
+
+class Writer {
+  private parts: Uint8Array[] = [];
+  bytes(v: Uint8Array): void { this.parts.push(v); }
+  u8(v: number): void { this.parts.push(new Uint8Array([v & 0xff])); }
+  u16(v: number): void {
+    const b = new Uint8Array(2);
+    new DataView(b.buffer).setUint16(0, v, false);
+    this.parts.push(b);
+  }
+  u32(v: number): void {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, v >>> 0, false);
+    this.parts.push(b);
+  }
+  done(): Uint8Array { return concatBytes(...this.parts); }
+}
+
+class Reader {
+  private offset = 0;
+  constructor(private readonly buf: Uint8Array) {}
+  need(n: number): void {
+    if (this.buf.length - this.offset < n) throw new Error('media header: truncated');
+  }
+  take(n: number): Uint8Array {
+    this.need(n);
+    const out = this.buf.slice(this.offset, this.offset + n);
+    this.offset += n;
+    return out;
+  }
+  u8(): number { this.need(1); const v = this.buf[this.offset] ?? 0; this.offset += 1; return v; }
+  u16(): number {
+    this.need(2);
+    const v = new DataView(this.buf.buffer, this.buf.byteOffset + this.offset, 2).getUint16(0, false);
+    this.offset += 2;
+    return v;
+  }
+  u32(): number {
+    this.need(4);
+    const v = new DataView(this.buf.buffer, this.buf.byteOffset + this.offset, 4).getUint32(0, false);
+    this.offset += 4;
+    return v;
+  }
+  get remaining(): number { return this.buf.length - this.offset; }
+  finish(): void {
+    if (this.remaining !== 0) throw new Error('media header: trailing bytes');
+  }
+}
+
+function clampU32(value: number): number {
+  if (!Number.isFinite(value) || value < 0) return 0;
+  return Math.min(0xffffffff, Math.trunc(value));
+}
+
+export function encodeMediaHeader(header: MediaHeader): Uint8Array {
+  assertLength(header.fileId, 16, 'fileId');
+  assertLength(header.key, 32, 'media key');
+  assertLength(header.contentHash, 32, 'contentHash');
+  const filename = utf8Encode(header.filename.slice(0, 255));
+  const contentType = utf8Encode(header.contentType.slice(0, 128));
+  const peaks = header.peaks.slice(0, MAX_PEAKS).map((p) => {
+    const clamped = Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0;
+    return Math.round(clamped * 255);
+  });
+  const w = new Writer();
+  w.bytes(MAGIC);
+  w.u8(MEDIA_HEADER_VERSION);
+  w.u8(KIND_TO_BYTE[header.kind]);
+  w.bytes(header.fileId);
+  w.bytes(header.key);
+  w.bytes(header.contentHash);
+  w.u32(clampU32(header.totalSize));
+  w.u32(clampU32(header.chunkCount));
+  w.u16(filename.length);
+  w.bytes(filename);
+  w.u16(contentType.length);
+  w.bytes(contentType);
+  w.u32(clampU32(header.width));
+  w.u32(clampU32(header.height));
+  w.u32(clampU32(header.durationMs));
+  w.u16(peaks.length);
+  w.bytes(new Uint8Array(peaks));
+  const thumb = header.thumbnail ?? new Uint8Array(0);
+  w.u32(thumb.length);
+  if (thumb.length > 0) w.bytes(thumb);
+  return w.done();
+}
+
+export function decodeMediaHeader(bytes: Uint8Array): MediaHeader {
+  const r = new Reader(bytes);
+  const magic = r.take(4);
+  if (!magic.every((b, i) => b === MAGIC[i])) {
+    throw new Error('media header: bad magic');
+  }
+  const version = r.u8();
+  if (version !== MEDIA_HEADER_VERSION) {
+    throw new Error('media header: unsupported version');
+  }
+  const kindByte = r.u8();
+  const kind = BYTE_TO_KIND[kindByte];
+  if (kind === undefined) {
+    throw new Error('media header: unknown kind');
+  }
+  const fileId = r.take(16);
+  const key = r.take(32);
+  const contentHash = r.take(32);
+  const totalSize = r.u32();
+  const chunkCount = r.u32();
+  const filename = new TextDecoder('utf-8', { fatal: true }).decode(r.take(r.u16()));
+  const contentType = new TextDecoder('utf-8', { fatal: true }).decode(r.take(r.u16()));
+  const width = r.u32();
+  const height = r.u32();
+  const durationMs = r.u32();
+  const peaksCount = r.u16();
+  if (peaksCount > MAX_PEAKS) {
+    throw new Error('media header: peaks exceed maximum');
+  }
+  const peaks = Array.from(r.take(peaksCount), (b) => b / 255);
+  const thumbLen = r.u32();
+  const thumbnail = thumbLen > 0 ? r.take(thumbLen) : null;
+  r.finish();
+  return { kind, filename, contentType, width, height, durationMs, peaks, fileId, key, contentHash, totalSize, chunkCount, thumbnail };
+}
+
+// --- media wire ---------------------------------------------------------------
+
+export interface ParsedMediaWire {
+  headerEnvelope: Uint8Array;
+  chunks: Uint8Array[];
+}
+
+export function encodeMediaWire(headerEnvelope: Uint8Array, chunks: readonly Uint8Array[]): Uint8Array {
+  if (headerEnvelope.length === 0) {
+    throw new Error('media wire: empty header envelope');
+  }
+  if (chunks.length > 0xffff) {
+    throw new Error('media wire: too many chunks');
+  }
+  const w = new Writer();
+  w.u32(headerEnvelope.length);
+  w.bytes(headerEnvelope);
+  w.u16(chunks.length);
+  for (const chunk of chunks) {
+    w.u32(chunk.length);
+    w.bytes(chunk);
+  }
+  return w.done();
+}
+
+export function parseMediaWire(bytes: Uint8Array): ParsedMediaWire {
+  const r = new Reader(bytes);
+  const headerLen = r.u32();
+  if (headerLen === 0 || headerLen > 1_000_000) {
+    throw new Error('media wire: invalid header envelope length');
+  }
+  const headerEnvelope = r.take(headerLen);
+  const chunkCount = r.u16();
+  const chunks: Uint8Array[] = [];
+  for (let i = 0; i < chunkCount; i++) {
+    const len = r.u32();
+    if (len === 0) {
+      throw new Error('media wire: empty chunk');
+    }
+    chunks.push(r.take(len));
+  }
+  r.finish();
+  return { headerEnvelope, chunks };
+}

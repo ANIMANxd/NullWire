@@ -44,6 +44,30 @@ export function formatSafetyDigits(digits: string): string[] {
   return groups;
 }
 
+/** SI size: `142 KB`, `6.4 MB`, `900 B` (tabular in UI). */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unit = 'B';
+  for (const u of units) {
+    value /= 1024;
+    unit = u;
+    if (value < 1024) break;
+  }
+  const text = value >= 100 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, '');
+  return `${text} ${unit}`;
+}
+
+/** Voice duration: `0:24`, `1:05` (tabular in UI). */
+export function formatDurationMs(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = String(totalSec % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
 /** Extract display text from a decrypted message payload (Prompt 04 rows). */
 export function payloadText(payload: unknown): string {
   if (typeof payload === 'string') return payload;

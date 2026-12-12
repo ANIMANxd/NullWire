@@ -47,7 +47,7 @@
 <main class="flex h-full items-center justify-center overflow-y-auto bg-surface px-lg py-xl">
   <section
     aria-label="First-run setup"
-    class="flex w-full max-w-md flex-col gap-lg rounded-xl border border-outline bg-surface-elevated p-xl"
+    class="flex w-full max-w-[28rem] flex-col gap-lg rounded-xl border border-outline bg-surface-elevated p-xl"
   >
     <div class="flex flex-col items-center gap-md text-center">
       <div class="flex h-12 w-12 items-center justify-center rounded-full border border-outline-outgoing bg-primary-container">

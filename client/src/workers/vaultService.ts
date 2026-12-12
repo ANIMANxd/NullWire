@@ -25,6 +25,20 @@ import type { RawBackend } from '../storage/backend';
 import { IdbKeyVaultStore, KeyVault, MemoryKeyVaultStore, type KeyVaultStore, type KeyringHook } from '../storage/keyVault';
 import { MediaStore, type MediaBlobBackend } from '../storage/mediaStore';
 import { memzero } from '../crypto/kdf';
+import {
+  decryptMedia,
+  decryptMediaChunk,
+  encryptMedia,
+  encryptMediaChunk,
+  generateMediaKey,
+  mediaContentHash,
+} from '../crypto/mediaCrypto';
+import {
+  decodeMediaHeader,
+  encodeMediaHeader,
+  type MediaHeaderMeta,
+  type MediaKindName,
+} from '../transport/mediaEnvelope';
 
 export interface VaultServiceOptions {
   mediaBackend?: MediaBlobBackend;
@@ -63,6 +77,57 @@ function optNumber(params: Record<string, unknown>, key: string): number | undef
 
 function clampInt(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function reqStringArray(params: Record<string, unknown>, key: string): string[] {
+  const value = params[key];
+  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
+    throw new Error(`vault: missing or invalid param ${key}`);
+  }
+  return value as string[];
+}
+
+function optNumberArray(params: Record<string, unknown>, key: string): number[] {
+  const value = params[key];
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new Error(`vault: missing or invalid param ${key}`);
+  }
+  return value
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    .slice(0, 2048)
+    .map((v) => Math.max(0, Math.min(1, v)));
+}
+
+function parseMediaMeta(raw: unknown): MediaHeaderMeta {
+  const meta = reqObject(raw);
+  const kindRaw = meta['kind'];
+  if (kindRaw !== 'image' && kindRaw !== 'voice' && kindRaw !== 'file') {
+    throw new Error('vault: invalid media kind');
+  }
+  const kind: MediaKindName = kindRaw;
+  const filename = typeof meta['filename'] === 'string' ? meta['filename'].slice(0, 255) : 'file';
+  const contentType = typeof meta['contentType'] === 'string' ? meta['contentType'].slice(0, 128) : 'application/octet-stream';
+  const num = (key: string): number => {
+    const v = meta[key];
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0;
+  };
+  return {
+    kind,
+    filename,
+    contentType,
+    width: num('width'),
+    height: num('height'),
+    durationMs: num('durationMs'),
+    peaks: optNumberArray(meta, 'peaks'),
+  };
+}
+
+interface FileTransferSessionState {
+  key: Uint8Array;
+  fileId: Uint8Array;
+  contentHash: Uint8Array;
+  chunkCount: number;
 }
 
 function hexField(params: Record<string, unknown>, key: string, byteLength?: number): Uint8Array {
@@ -127,6 +192,8 @@ export class VaultService {
   readonly mediaStore: MediaStore;
   private masterKey: Uint8Array;
   private sessions = new Map<string, RatchetSession>();
+  /** In-memory-only P2P file-transfer chunk sessions, keyed by fileId hex. */
+  private fileTransferSessions = new Map<string, FileTransferSessionState>();
 
   constructor(db: VaultDatabase, mediaStore: MediaStore, masterKey: Uint8Array) {
     assertLength(masterKey, 32, 'vault master key');
@@ -153,6 +220,10 @@ export class VaultService {
   }
 
   async close(): Promise<void> {
+    for (const state of this.fileTransferSessions.values()) {
+      memzero(state.key);
+    }
+    this.fileTransferSessions.clear();
     this.mediaStore.close();
     await this.db.close();
     memzero(this.masterKey);
@@ -330,6 +401,65 @@ export class VaultService {
         await this.persistSession(peerDeviceIdHex, session);
         return { plaintextHex: bytesToHex(plaintext) };
       }
+      case 'encryptMediaMessage':
+        return this.encryptMediaMessage(p);
+      case 'decryptMediaMessage':
+        return this.decryptMediaMessage(p);
+      case 'hashData': {
+        const data = hexField(p, 'dataHex');
+        return { hashHex: bytesToHex(await mediaContentHash(data)) };
+      }
+      case 'fileTransferInit': {
+        const contentHash = hexField(p, 'contentHashHex', 32);
+        const chunkCount = clampInt(optNumber(p, 'chunkCount') ?? 0, 0, 0x7fffffff);
+        const S = await initSodium();
+        const fileId = S.randombytes_buf(16);
+        const key = await generateMediaKey();
+        this.fileTransferSessions.set(bytesToHex(fileId), {
+          key,
+          fileId,
+          contentHash,
+          chunkCount,
+        });
+        return { fileIdHex: bytesToHex(fileId), keyHex: bytesToHex(key) };
+      }
+      case 'fileTransferReceiveInit': {
+        const fileId = hexField(p, 'fileIdHex', 16);
+        const key = hexField(p, 'keyHex', 32);
+        const contentHash = hexField(p, 'contentHashHex', 32);
+        const chunkCount = clampInt(optNumber(p, 'chunkCount') ?? 0, 0, 0x7fffffff);
+        this.fileTransferSessions.set(bytesToHex(fileId), { key, fileId, contentHash, chunkCount });
+        return { ok: true };
+      }
+      case 'encryptFileChunk': {
+        const state = this.requireFileSession(reqString(p, 'fileIdHex'));
+        const index = clampInt(optNumber(p, 'index') ?? -1, -1, 0x7fffffff);
+        if (index < 0) throw new Error('vault: invalid chunk index');
+        const chunk = await encryptMediaChunk(
+          state.key, state.fileId, state.contentHash, index, state.chunkCount,
+          hexField(p, 'dataHex'),
+        );
+        return { chunkHex: bytesToHex(chunk) };
+      }
+      case 'decryptFileChunk': {
+        const state = this.requireFileSession(reqString(p, 'fileIdHex'));
+        const index = clampInt(optNumber(p, 'index') ?? -1, -1, 0x7fffffff);
+        if (index < 0) throw new Error('vault: invalid chunk index');
+        const plaintext = await decryptMediaChunk(
+          state.key, state.fileId, state.contentHash, index, state.chunkCount,
+          hexField(p, 'chunkHex'),
+        );
+        return { plaintextHex: bytesToHex(plaintext) };
+      }
+      case 'fileTransferEnd': {
+        const fileIdHex = reqString(p, 'fileIdHex');
+        const state = this.fileTransferSessions.get(fileIdHex);
+        if (state !== undefined) {
+          memzero(state.key);
+          this.fileTransferSessions.delete(fileIdHex);
+        }
+        return { ok: true };
+      }
       default:
         throw new Error(`vault: unknown method ${method}`);
     }
@@ -446,6 +576,90 @@ export class VaultService {
       deviceId: peerDeviceIdHex,
       sessionStateEnc: concatBytes(sealed.nonce, sealed.ciphertext),
     });
+  }
+
+  private requireFileSession(fileIdHex: string): FileTransferSessionState {
+    const state = this.fileTransferSessions.get(fileIdHex);
+    if (state === undefined) {
+      throw new Error('vault: unknown file transfer session');
+    }
+    return state;
+  }
+
+  /**
+   * Small-lane media encryption: fresh per-file key (worker-only), chunked
+   * mediaCrypto, then the binary header (key included) sealed under the
+   * peer ratchet session. The per-file key never crosses the RPC boundary.
+   */
+  private async encryptMediaMessage(p: Record<string, unknown>): Promise<unknown> {
+    const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+    const data = hexField(p, 'dataHex');
+    const meta = parseMediaMeta(p['meta']);
+    const thumbnail = optHexField(p, 'thumbnailHex');
+    const key = await generateMediaKey();
+    try {
+      const encrypted = await encryptMedia(data, key);
+      const headerBytes = encodeMediaHeader({
+        ...meta,
+        fileId: encrypted.fileId,
+        key,
+        contentHash: encrypted.contentHash,
+        totalSize: data.length,
+        chunkCount: encrypted.chunkCount,
+        thumbnail,
+      });
+      const session = await this.sessionFor(peerDeviceIdHex);
+      const headerEnvelope = await encryptMessage(session, headerBytes);
+      await this.persistSession(peerDeviceIdHex, session);
+      return {
+        headerEnvelopeHex: bytesToHex(headerEnvelope),
+        chunksHex: encrypted.chunks.map((c) => bytesToHex(c)),
+        chunkCount: encrypted.chunkCount,
+      };
+    } finally {
+      memzero(key);
+    }
+  }
+
+  /** Inverse of encryptMediaMessage; the bootstrap/session retry lives in messaging. */
+  private async decryptMediaMessage(p: Record<string, unknown>): Promise<unknown> {
+    const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+    const session = await this.sessionFor(peerDeviceIdHex);
+    const headerPlain = await decryptMessage(session, hexField(p, 'headerEnvelopeHex'));
+    await this.persistSession(peerDeviceIdHex, session);
+    const header = decodeMediaHeader(headerPlain);
+    memzero(headerPlain);
+    const chunksHex = reqStringArray(p, 'chunksHex');
+    if (chunksHex.length !== header.chunkCount) {
+      memzero(header.key);
+      throw new Error('vault: media chunk count mismatch');
+    }
+    const chunks = chunksHex.map((hex) => hexToBytes(hex));
+    try {
+      const plaintext = await decryptMedia(header.key, {
+        fileId: header.fileId,
+        contentHash: header.contentHash,
+        chunkCount: header.chunkCount,
+        chunkSize: 64 * 1024,
+        chunks,
+      });
+      return {
+        plaintextHex: bytesToHex(plaintext),
+        totalSize: header.totalSize,
+        thumbnailHex: header.thumbnail === null ? null : bytesToHex(header.thumbnail),
+        meta: {
+          kind: header.kind,
+          filename: header.filename,
+          contentType: header.contentType,
+          width: header.width,
+          height: header.height,
+          durationMs: header.durationMs,
+          peaks: header.peaks,
+        },
+      };
+    } finally {
+      memzero(header.key);
+    }
   }
 }
 

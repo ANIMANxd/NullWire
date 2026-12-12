@@ -249,6 +249,65 @@ describe('E2EE online + offline messaging through the real Go relay', () => {
         return record?.status === 'delivered';
       });
 
+      // 2b) Small media lane (Prompt 06): image + voice note via relay.
+      const imageBytes = new Uint8Array(200_000);
+      for (let i = 0; i < imageBytes.length; i++) imageBytes[i] = (i * 7) % 251;
+      const thumbBytes = new Uint8Array(420).fill(0x9e);
+      const imageResult = await alice.messaging.sendMedia({
+        peerDeviceIdHex: bob.bundle.deviceIdHex,
+        data: imageBytes,
+        thumbnail: thumbBytes,
+        meta: {
+          kind: 'image', filename: 'photo.webp', contentType: 'image/webp',
+          width: 1600, height: 1200, durationMs: 0, peaks: [],
+        },
+      });
+      await pollUntil('bob decrypts image media', async () => {
+        const page = await bob.vault.getMessagesPage(alice.bundle.deviceIdHex, null, 100);
+        return page.some((r) => r.kind === 'image');
+      });
+      {
+        const page = await bob.vault.getMessagesPage(alice.bundle.deviceIdHex, null, 100);
+        const record = page.find((r) => r.kind === 'image');
+        const payload = record?.payload as { mediaHash?: string; placeholderHash?: string } | undefined;
+        expect(payload?.mediaHash).toBe(imageResult.mediaHash);
+        const received = await bob.vault.mediaGet(payload?.mediaHash as string);
+        expect(received).toEqual(imageBytes);
+        const receivedThumb = await bob.vault.mediaGet(payload?.placeholderHash as string);
+        expect(receivedThumb).toEqual(thumbBytes);
+      }
+      await pollUntil('alice image delivered', async () => {
+        const record = await alice.vault.getMessage(imageResult.idHex);
+        return record?.status === 'delivered';
+      });
+
+      const voiceBytes = new Uint8Array(60_000);
+      for (let i = 0; i < voiceBytes.length; i++) voiceBytes[i] = (i * 13) % 241;
+      const voiceResult = await alice.messaging.sendMedia({
+        peerDeviceIdHex: bob.bundle.deviceIdHex,
+        data: voiceBytes,
+        meta: {
+          kind: 'voice', filename: 'voice-note', contentType: 'audio/webm;codecs=opus',
+          width: 0, height: 0, durationMs: 24_000, peaks: [0.1, 0.5, 0.9, 0.3],
+        },
+      });
+      await pollUntil('bob decrypts voice note', async () => {
+        const page = await bob.vault.getMessagesPage(alice.bundle.deviceIdHex, null, 100);
+        return page.some((r) => r.kind === 'voice');
+      });
+      {
+        const page = await bob.vault.getMessagesPage(alice.bundle.deviceIdHex, null, 100);
+        const record = page.find((r) => r.kind === 'voice');
+        const payload = record?.payload as { mediaHash?: string; durationMs?: number } | undefined;
+        expect(payload?.durationMs).toBe(24_000);
+        const received = await bob.vault.mediaGet(payload?.mediaHash as string);
+        expect(received).toEqual(voiceBytes);
+      }
+      await pollUntil('alice voice delivered', async () => {
+        const record = await alice.vault.getMessage(voiceResult.idHex);
+        return record?.status === 'delivered';
+      });
+
       // 3) Offline: Bob disconnects, Alice sends, Bob reconnects.
       bob.transport.close();
       await sleep(1_000); // let the relay observe Bob offline

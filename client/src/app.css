@@ -50,7 +50,10 @@
   --radius-xl: 20px;
   --radius-full: 9999px;
 
-  /* === Named Spacing Tokens (enables p-lg, gap-sm, px-md, etc.) === */
+  /* === Named Spacing Tokens (enables p-lg, gap-sm, px-md, etc.) ===
+     NOTE: Tailwind v4 also resolves named max-w-* sizes through the
+     --spacing-* namespace, so max-w-md/lg would collapse to these px
+     values — components use explicit max-w-[28rem]/[32rem] instead. */
   --spacing-xs: 4px;
   --spacing-sm: 8px;
   --spacing-md: 12px;

@@ -35,6 +35,7 @@ import {
   decodeMsgAckPayload,
   decodeMsgDeliverPayload,
   decodePreKeyBundlePayload,
+  decodeRtcSignalPayload,
   encodeAuthResponsePayload,
   encodeFrame,
   encodeMsgAckPayload,
@@ -42,7 +43,9 @@ import {
   encodePingPayload,
   encodePongPayload,
   encodePreKeyUploadPayload,
+  encodeRtcSignalPayload,
   MsgAckStatus,
+  RtcSignalSubtype,
   type Frame,
   type PreKeyPayload,
 } from '../protocol';
@@ -160,8 +163,15 @@ export class WsClient {
   onRtt: ((rttMs: number) => void) | null = null;
   onDeliver: ((event: DeliverEvent) => Promise<DeliverResult>) | null = null;
   onMessageAck: ((ackedMsgId: Uint8Array, status: 'DELIVERED' | 'REJECTED') => void | Promise<void>) | null = null;
-  /** Coarse, identifier-free error signal (server ERROR code/reason). */
-  onErrorFrame: ((code: number, reason: string) => void) | null = null;
+  /** Coarse, identifier-free error signal (server ERROR code/reason/MsgID echo). */
+  onErrorFrame: ((code: number, reason: string, msgIdHex?: string) => void) | null = null;
+  /**
+   * Inbound RTC_SIGNAL (Prompt 06 file-transfer negotiation; payload stays
+   * opaque here). The wire frame carries no sender field (PROTOCOL.md
+   * §4.9), so receivers identify the peer from their own app-layer framing
+   * inside the payload (a 16-byte sender hint + ratchet envelope).
+   */
+  onRtcSignal: ((event: { msgId: Uint8Array; subtype: RtcSignalSubtype; payload: Uint8Array }) => void | Promise<void>) | null = null;
   onTransportError: ((message: string) => void) | null = null;
 
   private url: string;
@@ -360,6 +370,26 @@ export class WsClient {
         envelope: input.envelope,
       }),
     });
+  }
+
+  /**
+   * Send one RTC_SIGNAL frame. Returns the frame MsgID hex (for correlating
+   * a server UNKNOWN_DEVICE error echo when the peer is offline), or null
+   * when not connected.
+   */
+  sendRtcSignal(targetDeviceIdHex: string, subtype: RtcSignalSubtype, encryptedPayload: Uint8Array): string | null {
+    const target = hexToBytes(targetDeviceIdHex);
+    if (target.length !== 16) return null;
+    const msgId = this.randomBytes(16);
+    const frame: Frame = {
+      version: PROTOCOL_VERSION,
+      type: FrameType.RtcSignal,
+      msgId,
+      targetDeviceId: target,
+      timestampMs: BigInt(this.now()),
+      payload: encodeRtcSignalPayload({ subtype, encryptedPayload }),
+    };
+    return this.sendFrameBytes(encodeFrame(frame)) ? bytesToHex(msgId) : null;
   }
 
   /** Fetch a peer's prekey bundle (consumes one OPK server-side). */
@@ -611,7 +641,22 @@ export class WsClient {
           clearTimeout(pendingFetch.timer);
           pendingFetch.reject(new Error(reason));
         }
-        this.onErrorFrame?.(code, reason);
+        this.onErrorFrame?.(code, reason, key);
+        return;
+      }
+      case FrameType.RtcSignal: {
+        try {
+          const decoded = decodeRtcSignalPayload(frame.payload);
+          void Promise.resolve(
+            this.onRtcSignal?.({
+              msgId: frame.msgId.slice(),
+              subtype: decoded.subtype,
+              payload: decoded.encryptedPayload.slice(),
+            }),
+          ).catch(() => undefined);
+        } catch {
+          // malformed signal payload: drop silently
+        }
         return;
       }
       default:

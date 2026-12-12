@@ -162,7 +162,7 @@
     aria-label="Add friend"
   >
     <div
-      class="flex max-h-[94dvh] w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg md:max-w-lg md:rounded-xl"
+      class="flex max-h-[94dvh] w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg md:max-w-[32rem] md:rounded-xl"
       style="padding-bottom: max(env(safe-area-inset-bottom), 16px)"
     >
       <header class="flex items-center gap-sm">
