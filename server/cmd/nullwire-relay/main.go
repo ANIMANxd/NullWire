@@ -21,6 +21,12 @@
 //	                          Cloudflare Realtime TURN account + API token
 //	NULLWIRE_CF_TURN_MONTHLY_LIMIT
 //	                          Cloudflare generation quota/month (default 100000)
+//	NULLWIRE_ALLOWED_ORIGINS  comma-separated WebSocket Origin host patterns
+//	                          (default: same-host only; set e.g. "*.loca.lt" when
+//	                          exposing the relay through a tunnel whose public
+//	                          host differs from the bind host)
+//	NULLWIRE_HANDSHAKE_BURST  per-IP pre-auth handshake burst (default 5/min;
+//	                          raise when many clients share one tunnel source IP)
 //
 // The "invite" subcommand mints a signed, expiring, single-use invite
 // token (prints only the token, hex, to stdout) using
@@ -39,6 +45,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -158,6 +165,18 @@ func runServe(args []string, getenv func(string) string, logger *log.Logger) int
 		Logger:    logger,
 	}
 	cfg.TurnProvider = turnProvider
+	if origins := getenv("NULLWIRE_ALLOWED_ORIGINS"); origins != "" {
+		for _, origin := range strings.Split(origins, ",") {
+			if trimmed := strings.TrimSpace(origin); trimmed != "" {
+				cfg.AllowedOrigins = append(cfg.AllowedOrigins, trimmed)
+			}
+		}
+	}
+	if raw := getenv("NULLWIRE_HANDSHAKE_BURST"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			cfg.HandshakeBurst = parsed
+		}
+	}
 	srv := server.New(cfg,
 		auth.NewVerifier(allowlist, auth.NewInviteRedeemer([]byte(inviteSecret))),
 		hub.NewRegistry(),
