@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NullWire",
+  "version": "0.1.0",
+  "identifier": "com.nullwire.messaging",
+  "build": {
+    "frontendDist": "../../client/dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "pnpm --prefix ../client dev",
+    "beforeBuildCommand": "pnpm --prefix ../client build"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "NullWire",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 360,
+        "minHeight": 560,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost https: ws: wss:; frame-src https://accounts.google.com"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "shortcutName": "NullWire",
+    "shortDescription": "Private, zero-disk, end-to-end encrypted messaging",
+    "longDescription": "NullWire is a private, zero-server-storage, end-to-end encrypted messaging app for small trusted circles. The relay stores nothing; keys and history live only on your devices.",
+    "category": "Utility",
+    "copyright": "NullWire contributors"
+  }
+}

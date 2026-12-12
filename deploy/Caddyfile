@@ -1,0 +1,28 @@
+# NullWire behind Caddy: automatic HTTPS (Let's Encrypt) + WSS proxy,
+# zero access logging. Replace chat.example.com with your domain and
+# point its DNS A/AAAA records at this host first.
+#
+#   sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+#
+# The relay binds 127.0.0.1:8080 (see deploy/nullwire-relay.service);
+# Caddy terminates TLS and upgrades WebSocket connections transparently.
+
+chat.example.com {
+	encode gzip
+
+	# Zero access logs: relay and Caddy both discard request logs so no
+	# IPs, device IDs, endpoints, or payloads ever reach disk.
+	log {
+		output discard
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Real-IP {remote_host}
+	}
+
+	# Long-lived WebSocket + TURN-adjacent connections: generous timeouts.
+	handle_errors {
+		respond "{err.status_text}" {err.status_code}
+	}
+}

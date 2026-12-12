@@ -254,6 +254,108 @@ export class VaultClient {
     return this.call<SignedGroupMetadata>('updateGroupMembership', input);
   }
 
+  // --- zero-knowledge backup (Prompt 10); all crypto stays in-worker ---
+
+  backupCreate(input: { mode: 'phrase' } | { mode: 'passphrase'; passphrase: string }): Promise<{ mode: string; mnemonic?: string }> {
+    return this.call('backupCreate', input);
+  }
+
+  backupKeyStatus(): Promise<{ hasKey: boolean; mode: string | null; unlocked: boolean }> {
+    return this.call('backupKeyStatus', {});
+  }
+
+  async backupShowMnemonic(): Promise<string> {
+    const result = await this.call<{ mnemonic: string }>('backupShowMnemonic', {});
+    return result.mnemonic;
+  }
+
+  async backupCreateKeyCheck(): Promise<Uint8Array> {
+    const result = await this.call<{ bytes: unknown }>('backupCreateKeyCheck', {});
+    return toUint8Array(result.bytes);
+  }
+
+  backupVerifyKeyCheck(input: {
+    keycheckBytes: Uint8Array;
+    passphrase?: string;
+    mnemonic?: string;
+  }): Promise<{ ok: boolean; mode: string }> {
+    return this.call('backupVerifyKeyCheck', input);
+  }
+
+  backupKeycheckMatches(keycheckBytes: Uint8Array): Promise<{ matches: boolean }> {
+    return this.call('backupKeycheckMatches', { keycheckBytes });
+  }
+
+  backupLock(): Promise<{ ok: boolean }> {
+    return this.call('backupLock', {});
+  }
+
+  async backupEncryptChunk(kind: string, plaintext: Uint8Array): Promise<Uint8Array> {
+    const result = await this.call<{ bytes: unknown }>('backupEncryptChunk', { kind, plaintext });
+    return toUint8Array(result.bytes);
+  }
+
+  async backupDecryptChunk(bytes: Uint8Array): Promise<{ kind: string; plaintext: Uint8Array }> {
+    const result = await this.call<{ kind: string; plaintext: unknown }>('backupDecryptChunk', { bytes });
+    return { kind: result.kind, plaintext: toUint8Array(result.plaintext) };
+  }
+
+  backupCollectDelta(input: { includeMedia: boolean }): Promise<{
+    payload: Record<string, unknown>;
+    cursor: string;
+    mediaHashes: string[];
+    hasChanges: boolean;
+  }> {
+    return this.call('backupCollectDelta', input);
+  }
+
+  backupPendingEstimate(input: { includeMedia: boolean }): Promise<{
+    deltaBytes: number;
+    mediaBytes: number;
+    totalBytes: number;
+    pendingMessages: number;
+    hasChanges: boolean;
+  }> {
+    return this.call('backupPendingEstimate', input);
+  }
+
+  backupAdvanceCursor(cursor: string): Promise<{ ok: boolean }> {
+    return this.call('backupAdvanceCursor', { cursor });
+  }
+
+  backupAllocateSeq(timestampMs: number): Promise<{ seq: number; timestampMs: number }> {
+    return this.call('backupAllocateSeq', { timestampMs });
+  }
+
+  async backupEncryptMedia(hashHex: string): Promise<Uint8Array> {
+    const result = await this.call<{ bytes: unknown }>('backupEncryptMedia', { hashHex });
+    return toUint8Array(result.bytes);
+  }
+
+  backupCreateSnapshot(): Promise<{ payload: Record<string, unknown> }> {
+    return this.call('backupCreateSnapshot', {});
+  }
+
+  backupDecryptAndApply(input: { bytes: Uint8Array; applyAs: 'log' | 'snapshot' }): Promise<{
+    kind: string;
+    messages: number;
+    contacts: number;
+    conversations: number;
+    groups: number;
+    peerDevices: number;
+    identityRestored: boolean;
+  }> {
+    return this.call('backupDecryptAndApply', input);
+  }
+
+  backupDecryptAndImportMedia(input: { bytes: Uint8Array; expectedHashHex: string }): Promise<{ hashHex: string; size: number }> {
+    return this.call('backupDecryptAndImportMedia', input);
+  }
+
+  mediaClearAll(): Promise<{ removed: number }> {
+    return this.call('mediaClearAll', {});
+  }
+
   async getPeerDevice(deviceIdHex: string): Promise<{
     deviceId: string;
     userId: string | null;

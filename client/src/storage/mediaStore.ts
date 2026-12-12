@@ -423,6 +423,34 @@ export class MediaStore {
     return this.totalBytes;
   }
 
+  /** Sealed size of one stored file, or null when absent (backup estimates). */
+  async sizeOf(hashHex: string): Promise<number | null> {
+    return this.backend.stat(`${hashHex}.enc`);
+  }
+
+  /** All stored content hashes (backup snapshot enumeration). */
+  async listHashes(): Promise<string[]> {
+    const names = await this.backend.list();
+    return names
+      .filter((n) => n.endsWith('.enc'))
+      .map((n) => n.slice(0, -4))
+      .sort();
+  }
+
+  /** Delete every stored media file (Settings → Clear Media Cache). */
+  async clearAll(): Promise<number> {
+    const names = await this.backend.list();
+    let removed = 0;
+    for (const name of names) {
+      if (!name.endsWith('.enc')) continue;
+      await this.backend.delete(name);
+      removed += 1;
+    }
+    this.index.clear();
+    this.totalBytes = 0;
+    return removed;
+  }
+
   close(): void {
     memzero(this.masterKey);
   }

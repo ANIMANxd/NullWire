@@ -15,7 +15,8 @@
  * Vitest without a real Worker.
  */
 
-import { assertLength, bytesToHex, concatBytes, equalBytes, hexToBytes } from '../crypto/bytes';
+import { open, seal } from '../crypto/aead';
+import { assertLength, bytesToHex, concatBytes, equalBytes, hexToBytes, utf8Encode } from '../crypto/bytes';
 import {
   createDeviceRevocation,
   decryptLinkTransfer,
@@ -51,13 +52,16 @@ import {
   type IdentityExtension,
   type LockManagerLike,
   type MessageInput,
+  type StoredBackupState,
   type StoredUserIdentity,
   type UserDirectoryEntry,
 } from '../storage/db';
 import type { RawBackend } from '../storage/backend';
 import { IdbKeyVaultStore, KeyVault, MemoryKeyVaultStore, type KeyVaultStore, type KeyringHook } from '../storage/keyVault';
 import { MediaStore, type MediaBlobBackend } from '../storage/mediaStore';
-import { memzero } from '../crypto/kdf';
+import { deriveBackupKey, memzero } from '../crypto/kdf';
+import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bip39';
+import { wordlist as bip39English } from '@scure/bip39/wordlists/english.js';
 import {
   decryptMedia,
   decryptMediaChunk,
@@ -167,6 +171,90 @@ function parseMediaMeta(raw: unknown): MediaHeaderMeta {
     ...(routingHex('senderUserIdHex') !== undefined ? { senderUserIdHex: routingHex('senderUserIdHex') } : {}),
     ...(routingHex('peerUserIdHex') !== undefined ? { peerUserIdHex: routingHex('peerUserIdHex') } : {}),
     ...(routingHex('midHex') !== undefined ? { midHex: routingHex('midHex') } : {}),
+  };
+}
+
+// --- backup constants/helpers (Prompt 10) ---------------------------------------
+
+const BACKUP_KEY_AD = utf8Encode('NullWire-v1-BackupKey');
+const BACKUP_CHECK_AD = utf8Encode('NullWire-v1-BackupKeyCheck');
+const BACKUP_CANARY = 'NullWireBackupKeyCheckV1';
+const BACKUP_CHUNK_MAGIC = utf8Encode('NWBC');
+const BACKUP_KIND_BYTE: Record<string, number> = { log: 1, media: 2, snapshot: 3 };
+const BACKUP_KIND_NAME: Record<number, string> = { 1: 'log', 2: 'media', 3: 'snapshot' };
+
+function parseDeviceIdentityObject(raw: unknown): DeviceIdentity {
+  if (typeof raw !== 'object' || raw === null) throw new Error('vault: invalid backup identity');
+  const o = raw as Record<string, unknown>;
+  const field = (obj: Record<string, unknown>, key: string, bytes: number): Uint8Array => {
+    const v = obj[key];
+    if (typeof v !== 'string') throw new Error('vault: invalid backup identity');
+    let out: Uint8Array;
+    try {
+      out = hexToBytes(v);
+    } catch {
+      throw new Error('vault: invalid backup identity');
+    }
+    assertLength(out, bytes, key);
+    return out;
+  };
+  const pair = (key: string): { publicKey: Uint8Array; privateKey: Uint8Array } => {
+    const sub = o[key];
+    if (typeof sub !== 'object' || sub === null) throw new Error('vault: invalid backup identity');
+    const s = sub as Record<string, unknown>;
+    return { publicKey: field(s, 'publicKeyHex', 32), privateKey: field(s, 'privateKeyHex', 64) };
+  };
+  const spkRaw = o['signedPreKey'];
+  if (typeof spkRaw !== 'object' || spkRaw === null) throw new Error('vault: invalid backup identity');
+  const spk = spkRaw as Record<string, unknown>;
+  const opksRaw = o['oneTimePreKeys'];
+  if (!Array.isArray(opksRaw) || opksRaw.length > 256) throw new Error('vault: invalid backup identity');
+  const oneTimePreKeys = opksRaw.map((entry) => {
+    if (typeof entry !== 'object' || entry === null) throw new Error('vault: invalid backup identity');
+    const e = entry as Record<string, unknown>;
+    return {
+      keyId: field(e, 'keyIdHex', 16),
+      publicKey: field(e, 'publicKeyHex', 32),
+      privateKey: field(e, 'privateKeyHex', 32),
+    };
+  });
+  return {
+    deviceId: field(o, 'deviceIdHex', 16),
+    ed25519: pair('ed25519'),
+    x25519: (() => {
+      const sub = o['x25519'] as Record<string, unknown>;
+      return { publicKey: field(sub, 'publicKeyHex', 32), privateKey: field(sub, 'privateKeyHex', 32) };
+    })(),
+    signedPreKey: {
+      publicKey: field(spk, 'publicKeyHex', 32),
+      privateKey: field(spk, 'privateKeyHex', 32),
+      signature: field(spk, 'signatureHex', 64),
+    },
+    oneTimePreKeys,
+  };
+}
+
+function serializeIdentityObject(identity: DeviceIdentity): Record<string, unknown> {
+  return {
+    deviceIdHex: bytesToHex(identity.deviceId),
+    ed25519: {
+      publicKeyHex: bytesToHex(identity.ed25519.publicKey),
+      privateKeyHex: bytesToHex(identity.ed25519.privateKey),
+    },
+    x25519: {
+      publicKeyHex: bytesToHex(identity.x25519.publicKey),
+      privateKeyHex: bytesToHex(identity.x25519.privateKey),
+    },
+    signedPreKey: {
+      publicKeyHex: bytesToHex(identity.signedPreKey.publicKey),
+      privateKeyHex: bytesToHex(identity.signedPreKey.privateKey),
+      signatureHex: bytesToHex(identity.signedPreKey.signature),
+    },
+    oneTimePreKeys: identity.oneTimePreKeys.map((opk) => ({
+      keyIdHex: bytesToHex(opk.keyId),
+      publicKeyHex: bytesToHex(opk.publicKey),
+      privateKeyHex: bytesToHex(opk.privateKey),
+    })),
   };
 }
 
@@ -290,6 +378,8 @@ export class VaultService {
   private sessionChains = new Map<string, Promise<void>>();
   /** In-memory-only P2P file-transfer chunk sessions, keyed by fileId hex. */
   private fileTransferSessions = new Map<string, FileTransferSessionState>();
+  /** Unlocked backup master key cache (Prompt 10); memzeroed on lock/close. */
+  private backupKeyCache: Uint8Array | null = null;
 
   private withSessionLock<T>(peerDeviceIdHex: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.sessionChains.get(peerDeviceIdHex) ?? Promise.resolve();
@@ -332,6 +422,10 @@ export class VaultService {
   }
 
   async close(): Promise<void> {
+    if (this.backupKeyCache !== null) {
+      memzero(this.backupKeyCache);
+      this.backupKeyCache = null;
+    }
     for (const state of this.fileTransferSessions.values()) {
       memzero(state.key);
     }
@@ -594,6 +688,50 @@ export class VaultService {
         return this.putGroupRpc(p);
       case 'updateGroupMembership':
         return this.updateGroupMembershipRpc(p);
+      // --- zero-knowledge backup (Prompt 10) ---
+      case 'backupCreate':
+        return this.backupCreateRpc(p);
+      case 'backupKeyStatus':
+        return this.backupKeyStatusRpc();
+      case 'backupShowMnemonic':
+        return this.backupShowMnemonicRpc();
+      case 'backupCreateKeyCheck':
+        return this.backupCreateKeyCheckRpc();
+      case 'backupVerifyKeyCheck':
+        return this.backupVerifyKeyCheckRpc(p);
+      case 'backupKeycheckMatches':
+        return this.backupKeycheckMatchesRpc(p);
+      case 'backupLock':
+        if (this.backupKeyCache !== null) {
+          memzero(this.backupKeyCache);
+          this.backupKeyCache = null;
+        }
+        return { ok: true };
+      case 'backupEncryptChunk':
+        return this.backupEncryptChunkRpc(p);
+      case 'backupDecryptChunk':
+        return this.backupDecryptChunkRpc(p);
+      case 'backupCollectDelta':
+        return this.backupCollectDeltaRpc(p);
+      case 'backupPendingEstimate':
+        return this.backupPendingEstimateRpc(p);
+      case 'backupAdvanceCursor':
+        await this.db.setSyncWatermark('backupCursor', reqString(p, 'cursor'));
+        return { ok: true };
+      case 'backupAllocateSeq':
+        return this.backupAllocateSeqRpc(p);
+      case 'backupEncryptMedia':
+        return this.backupEncryptMediaRpc(p);
+      case 'backupCreateSnapshot':
+        return this.backupCreateSnapshotRpc();
+      case 'backupDecryptAndApply':
+        return this.backupDecryptAndApplyRpc(p);
+      case 'backupDecryptAndImportMedia':
+        return this.backupDecryptAndImportMediaRpc(p);
+      case 'mediaClearAll': {
+        const removed = await this.mediaStore.clearAll();
+        return { removed };
+      }
       default:
         throw new Error(`vault: unknown method ${method}`);
     }
@@ -992,40 +1130,7 @@ export class VaultService {
     }
 
     // Merge the transferred directory (verifying every entry; bad ones skipped).
-    const directory: Record<string, UserDirectoryEntry> = {};
-    const rawDirectory = bundle['directory'];
-    if (typeof rawDirectory === 'object' && rawDirectory !== null) {
-      for (const [uid, rawEntry] of Object.entries(rawDirectory as Record<string, unknown>)) {
-        if (typeof rawEntry !== 'object' || rawEntry === null) continue;
-        const entryObj = rawEntry as Record<string, unknown>;
-        const pub = entryObj['userEd25519PublicKeyHex'];
-        if (typeof pub !== 'string') continue;
-        const devices: DeviceCertificate[] = [];
-        if (Array.isArray(entryObj['devices'])) {
-          for (const raw of entryObj['devices'] as unknown[]) {
-            try {
-              const parsed = parseDeviceCertificate(raw);
-              if (parsed.userIdHex.toLowerCase() === uid.toLowerCase() &&
-                (await verifyDeviceCertificate(parsed, pub, now))) {
-                devices.push(parsed);
-              }
-            } catch { /* skip */ }
-          }
-        }
-        const revs: DeviceRevocation[] = [];
-        if (Array.isArray(entryObj['revocations'])) {
-          for (const raw of entryObj['revocations'] as unknown[]) {
-            try {
-              const parsed = parseDeviceRevocation(raw);
-              if (await verifyDeviceRevocation(parsed, pub)) revs.push(parsed);
-            } catch { /* skip */ }
-          }
-        }
-        if (devices.length > 0) {
-          directory[uid.toLowerCase()] = { userEd25519PublicKeyHex: pub.toLowerCase(), devices, revocations: revs };
-        }
-      }
-    }
+    const directory = await this.mergeVerifiedDirectory({}, bundle['directory'], now);
     directory[userIdHex] = { userEd25519PublicKeyHex: userPubHex, devices: ownDevices, revocations };
 
     const groups: Record<string, SignedGroupMetadata> = {};
@@ -1219,6 +1324,585 @@ export class VaultService {
     await this.saveExt(ext);
     await this.db.upsertConversation({ id: signed.groupIdHex, kind: 'group', title: signed.name }).catch(() => undefined);
     return signed;
+  }
+
+  // --- zero-knowledge backup (Prompt 10) ---------------------------------------
+  // The dedicated Backup Master Key never leaves this worker: it is sealed
+  // under the vault master key in the identity extension (fast path) and
+  // only ever derived from phrase/passphrase at creation/restore. Chunk
+  // encryption/decryption and payload collection/application all happen
+  // here; the main thread only moves sealed bytes through adapters.
+
+  private async mergeVerifiedDirectory(
+    existing: Record<string, UserDirectoryEntry>,
+    rawDirectory: unknown,
+    nowMs: number,
+  ): Promise<Record<string, UserDirectoryEntry>> {
+    const directory: Record<string, UserDirectoryEntry> = { ...existing };
+    if (typeof rawDirectory !== 'object' || rawDirectory === null) return directory;
+    for (const [uidRaw, rawEntry] of Object.entries(rawDirectory as Record<string, unknown>)) {
+      if (typeof rawEntry !== 'object' || rawEntry === null) continue;
+      const entryObj = rawEntry as Record<string, unknown>;
+      const pub = entryObj['userEd25519PublicKeyHex'];
+      if (typeof pub !== 'string') continue;
+      const devices: DeviceCertificate[] = [];
+      if (Array.isArray(entryObj['devices'])) {
+        for (const raw of entryObj['devices'] as unknown[]) {
+          try {
+            const parsed = parseDeviceCertificate(raw);
+            if (parsed.userIdHex.toLowerCase() === uidRaw.toLowerCase() &&
+              (await verifyDeviceCertificate(parsed, pub, nowMs))) {
+              devices.push(parsed);
+            }
+          } catch { /* skip */ }
+        }
+      }
+      const revs: DeviceRevocation[] = [];
+      if (Array.isArray(entryObj['revocations'])) {
+        for (const raw of entryObj['revocations'] as unknown[]) {
+          try {
+            const parsed = parseDeviceRevocation(raw);
+            if (await verifyDeviceRevocation(parsed, pub)) revs.push(parsed);
+          } catch { /* skip */ }
+        }
+      }
+      if (devices.length > 0) {
+        directory[uidRaw.toLowerCase()] = { userEd25519PublicKeyHex: pub.toLowerCase(), devices, revocations: revs };
+      }
+    }
+    return directory;
+  }
+
+  private async sealBackupKeyIntoExt(
+    ext: IdentityExtension,
+    key: Uint8Array,
+    mode: StoredBackupState['mode'],
+    saltHex: string | null,
+  ): Promise<void> {
+    const sealed = await seal(key, this.masterKey, BACKUP_KEY_AD);
+    ext.backup = {
+      mode,
+      saltHex,
+      sealedKeyHex: bytesToHex(concatBytes(sealed.nonce, sealed.ciphertext)),
+    };
+  }
+
+  private async resolveBackupKey(): Promise<Uint8Array> {
+    if (this.backupKeyCache !== null) return this.backupKeyCache;
+    const ext = await this.loadExt();
+    if (ext.backup === null) throw new Error('vault: no backup key configured');
+    const packed = hexToBytes(ext.backup.sealedKeyHex);
+    if (packed.length < 24) throw new Error('vault: corrupted backup key state');
+    const key = await open(packed.subarray(24), packed.subarray(0, 24), this.masterKey, BACKUP_KEY_AD);
+    this.backupKeyCache = key;
+    return key;
+  }
+
+  private deriveKeyFromMnemonic(phrase: string): Uint8Array {
+    const normalized = phrase.trim().toLowerCase().split(/\s+/).join(' ');
+    try {
+      if (!validateMnemonic(normalized, bip39English)) {
+        throw new Error('backup: invalid recovery phrase');
+      }
+      return mnemonicToEntropy(normalized, bip39English);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('backup:')) throw error;
+      throw new Error('backup: invalid recovery phrase');
+    }
+  }
+
+  private async backupCreateRpc(p: Record<string, unknown>): Promise<{ mode: string; mnemonic?: string }> {
+    const mode = reqString(p, 'mode');
+    const ext = await this.loadExt();
+    const S = await initSodium();
+    if (mode === 'phrase') {
+      const entropy = S.randombytes_buf(32);
+      const mnemonic = entropyToMnemonic(entropy, bip39English);
+      const key = entropy.slice();
+      memzero(entropy);
+      await this.sealBackupKeyIntoExt(ext, key, 'entropy', null);
+      await this.saveExt(ext);
+      this.backupKeyCache = key;
+      return { mode: 'entropy', mnemonic };
+    }
+    if (mode === 'passphrase') {
+      const passphrase = reqString(p, 'passphrase');
+      if (passphrase.length < 8) throw new Error('backup: passphrase must be at least 8 characters');
+      const salt = S.randombytes_buf(16);
+      const key = await deriveBackupKey(passphrase, salt);
+      const saltHex = bytesToHex(salt);
+      memzero(salt);
+      await this.sealBackupKeyIntoExt(ext, key, 'argon2id', saltHex);
+      await this.saveExt(ext);
+      this.backupKeyCache = key;
+      return { mode: 'argon2id' };
+    }
+    throw new Error('vault: invalid backup mode');
+  }
+
+  private async backupKeyStatusRpc(): Promise<{ hasKey: boolean; mode: string | null; unlocked: boolean }> {
+    const ext = await this.loadExt();
+    return {
+      hasKey: ext.backup !== null,
+      mode: ext.backup?.mode ?? null,
+      unlocked: this.backupKeyCache !== null || ext.backup !== null,
+    };
+  }
+
+  private async backupShowMnemonicRpc(): Promise<{ mnemonic: string }> {
+    const ext = await this.loadExt();
+    if (ext.backup === null || ext.backup.mode !== 'entropy') {
+      throw new Error('backup: no recovery phrase for passphrase backups');
+    }
+    const key = await this.resolveBackupKey();
+    return { mnemonic: entropyToMnemonic(key, bip39English) };
+  }
+
+  private async keycheckBytesFor(key: Uint8Array, mode: StoredBackupState['mode'], saltHex: string | null): Promise<Uint8Array> {
+    const sealed = await seal(utf8Encode(BACKUP_CANARY), key, BACKUP_CHECK_AD);
+    const envelope = {
+      v: 1,
+      kdf: mode,
+      saltHex,
+      nonceHex: bytesToHex(sealed.nonce),
+      ctHex: bytesToHex(sealed.ciphertext),
+    };
+    return utf8Encode(JSON.stringify(envelope));
+  }
+
+  private parseKeycheck(bytes: Uint8Array): { mode: StoredBackupState['mode']; saltHex: string | null; nonceHex: string; ctHex: string } {
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown>;
+    } catch {
+      throw new Error('backup: invalid keycheck');
+    }
+    if (obj['v'] !== 1 || (obj['kdf'] !== 'entropy' && obj['kdf'] !== 'argon2id')) {
+      throw new Error('backup: invalid keycheck');
+    }
+    const nonceHex = obj['nonceHex'];
+    const ctHex = obj['ctHex'];
+    const saltHexRaw = obj['saltHex'];
+    if (typeof nonceHex !== 'string' || typeof ctHex !== 'string' ||
+      (saltHexRaw !== null && saltHexRaw !== undefined && typeof saltHexRaw !== 'string')) {
+      throw new Error('backup: invalid keycheck');
+    }
+    return {
+      mode: obj['kdf'] as StoredBackupState['mode'],
+      saltHex: typeof saltHexRaw === 'string' ? saltHexRaw : null,
+      nonceHex,
+      ctHex,
+    };
+  }
+
+  private async backupCreateKeyCheckRpc(): Promise<{ bytes: Uint8Array }> {
+    const ext = await this.loadExt();
+    if (ext.backup === null) throw new Error('vault: no backup key configured');
+    const key = await this.resolveBackupKey();
+    return { bytes: await this.keycheckBytesFor(key, ext.backup.mode, ext.backup.saltHex) };
+  }
+
+  private async backupVerifyKeyCheckRpc(p: Record<string, unknown>): Promise<{ ok: boolean; mode: string }> {
+    const bytes = bytesParam(p, 'keycheckBytes', 'keycheckHex');
+    const env = this.parseKeycheck(bytes);
+    let key: Uint8Array;
+    if (env.mode === 'argon2id') {
+      if (env.saltHex === null) throw new Error('backup: invalid keycheck');
+      key = await deriveBackupKey(reqString(p, 'passphrase'), hexToBytes(env.saltHex));
+    } else {
+      key = this.deriveKeyFromMnemonic(reqString(p, 'mnemonic'));
+    }
+    try {
+      const opened = await open(hexToBytes(env.ctHex), hexToBytes(env.nonceHex), key, BACKUP_CHECK_AD);
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(opened);
+      memzero(opened);
+      if (text !== BACKUP_CANARY) throw new Error('backup: keycheck mismatch');
+    } catch {
+      memzero(key);
+      throw new Error('backup: incorrect passphrase or recovery phrase');
+    }
+    const ext = await this.loadExt();
+    await this.sealBackupKeyIntoExt(ext, key, env.mode, env.saltHex);
+    await this.saveExt(ext);
+    this.backupKeyCache = key;
+    return { ok: true, mode: env.mode };
+  }
+
+  private async sealChunk(kind: string, plaintext: Uint8Array): Promise<Uint8Array> {
+    const kindByte = BACKUP_KIND_BYTE[kind];
+    if (kindByte === undefined) throw new Error('vault: invalid backup chunk kind');
+    const header = concatBytes(BACKUP_CHUNK_MAGIC, new Uint8Array([1, kindByte]));
+    const key = await this.resolveBackupKey();
+    const sealed = await seal(plaintext, key, header);
+    return concatBytes(header, sealed.nonce, sealed.ciphertext);
+  }
+
+  private async openChunk(bytes: Uint8Array): Promise<{ kind: string; plaintext: Uint8Array }> {
+    if (bytes.length < 6 + 24 + 16) throw new Error('backup: invalid chunk');
+    const header = bytes.subarray(0, 6);
+    if (!BACKUP_CHUNK_MAGIC.every((b, i) => bytes[i] === b) || bytes[4] !== 1) {
+      throw new Error('backup: invalid chunk');
+    }
+    const kind = BACKUP_KIND_NAME[bytes[5] as number];
+    if (kind === undefined) throw new Error('backup: invalid chunk kind');
+    const key = await this.resolveBackupKey();
+    const plaintext = await open(bytes.subarray(30), bytes.subarray(6, 30), key, header.slice());
+    return { kind, plaintext };
+  }
+
+  /** True when the sealed/cached backup key opens this keycheck canary. */
+  private async backupKeycheckMatchesRpc(p: Record<string, unknown>): Promise<{ matches: boolean }> {
+    try {
+      const bytes = bytesParam(p, 'keycheckBytes', 'keycheckHex');
+      const env = this.parseKeycheck(bytes);
+      const key = await this.resolveBackupKey();
+      const opened = await open(hexToBytes(env.ctHex), hexToBytes(env.nonceHex), key, BACKUP_CHECK_AD);
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(opened);
+      memzero(opened);
+      return { matches: text === BACKUP_CANARY };
+    } catch {
+      return { matches: false };
+    }
+  }
+
+  private async backupEncryptChunkRpc(p: Record<string, unknown>): Promise<{ bytes: Uint8Array }> {
+    const kind = reqString(p, 'kind');
+    const plaintext = bytesParam(p, 'plaintext', 'plaintextHex');
+    const bytes = await this.sealChunk(kind, plaintext);
+    memzero(plaintext);
+    return { bytes };
+  }
+
+  private async backupDecryptChunkRpc(p: Record<string, unknown>): Promise<{ kind: string; plaintext: Uint8Array }> {
+    const bytes = bytesParam(p, 'bytes', 'bytesHex');
+    return this.openChunk(bytes);
+  }
+
+  private parseBackupCursor(raw: string | null): { ts: number; id: string } {
+    if (raw === null) return { ts: 0, id: '' };
+    const sep = raw.indexOf(':');
+    if (sep < 0) return { ts: 0, id: '' };
+    const ts = Number(raw.slice(0, sep));
+    return { ts: Number.isFinite(ts) ? ts : 0, id: raw.slice(sep + 1) };
+  }
+
+  private async collectDelta(includeMedia: boolean): Promise<{
+    payload: Record<string, unknown>;
+    cursor: string;
+    mediaHashes: string[];
+    messages: Awaited<ReturnType<VaultDatabase['listMessagesSince']>>;
+    hasChanges: boolean;
+  }> {
+    const identity = await this.requireIdentity();
+    const ext = await this.loadExt();
+    const cursorRaw = await this.db.getSyncWatermark('backupCursor');
+    const cursor = this.parseBackupCursor(cursorRaw);
+    const messages = await this.db.listMessagesSince(cursor.ts, cursor.id, 500);
+    const contacts = await this.db.listContacts();
+    const conversations = await this.db.listConversations();
+    const peerRecords = await this.db.listPeerDevices();
+    const peerDevices = peerRecords.map((r) => ({
+      deviceIdHex: r.deviceId,
+      userId: r.userId,
+      ed25519PubKeyHex: r.ed25519PubKeyHex,
+    }));
+    const payload: Record<string, unknown> = {
+      version: 1,
+      type: 'delta',
+      deviceIdHex: bytesToHex(identity.deviceId),
+      exportedAtMs: Date.now(),
+      messages,
+      contacts,
+      conversations,
+      peerDevices,
+      groups: Object.values(ext.groups),
+      directory: ext.directory,
+    };
+    const nextCursor = messages.length > 0
+      ? `${(messages[messages.length - 1] as { createdAt: number }).createdAt}:${(messages[messages.length - 1] as { id: string }).id}`
+      : (cursorRaw ?? '0:');
+    const mediaHashes: string[] = [];
+    if (includeMedia) {
+      const seen = new Set<string>();
+      for (const m of messages) {
+        const rec = m.payload as Record<string, unknown> | null;
+        const hash = rec !== null && typeof rec === 'object' ? rec['mediaHash'] : undefined;
+        if (typeof hash === 'string' && hash.length > 0 && !seen.has(hash)) {
+          seen.add(hash);
+          mediaHashes.push(hash);
+        }
+      }
+    }
+    return { payload, cursor: nextCursor, mediaHashes, messages, hasChanges: messages.length > 0 || cursorRaw === null };
+  }
+
+  private async backupCollectDeltaRpc(p: Record<string, unknown>): Promise<{
+    payload: Record<string, unknown>;
+    cursor: string;
+    mediaHashes: string[];
+    hasChanges: boolean;
+  }> {
+    const collected = await this.collectDelta(optBoolean(p, 'includeMedia') ?? false);
+    return {
+      payload: collected.payload,
+      cursor: collected.cursor,
+      mediaHashes: collected.mediaHashes,
+      hasChanges: collected.hasChanges,
+    };
+  }
+
+  private async backupPendingEstimateRpc(p: Record<string, unknown>): Promise<{
+    deltaBytes: number;
+    mediaBytes: number;
+    totalBytes: number;
+    pendingMessages: number;
+    hasChanges: boolean;
+  }> {
+    const includeMedia = optBoolean(p, 'includeMedia') ?? false;
+    const collected = await this.collectDelta(includeMedia);
+    const encoded = utf8Encode(JSON.stringify(collected.payload));
+    const deltaBytes = encoded.length;
+    memzero(encoded);
+    let mediaBytes = 0;
+    if (includeMedia) {
+      for (const hash of collected.mediaHashes) {
+        mediaBytes += (await this.mediaStore.sizeOf(hash).catch(() => null)) ?? 0;
+      }
+    }
+    return {
+      deltaBytes,
+      mediaBytes,
+      totalBytes: deltaBytes + mediaBytes,
+      pendingMessages: collected.messages.length,
+      hasChanges: collected.hasChanges,
+    };
+  }
+
+  private async backupAllocateSeqRpc(p: Record<string, unknown>): Promise<{ seq: number; timestampMs: number }> {
+    const current = Number.parseInt((await this.db.getSyncWatermark('backupSeq')) ?? '0', 10);
+    const seq = (Number.isFinite(current) ? current : 0) + 1;
+    await this.db.setSyncWatermark('backupSeq', String(seq));
+    return { seq, timestampMs: Math.trunc(optNumber(p, 'timestampMs') ?? Date.now()) };
+  }
+
+  private async backupEncryptMediaRpc(p: Record<string, unknown>): Promise<{ bytes: Uint8Array }> {
+    const hashHex = reqString(p, 'hashHex').toLowerCase();
+    const plaintext = await this.mediaStore.get(hashHex);
+    try {
+      return { bytes: await this.sealChunk('media', plaintext) };
+    } finally {
+      memzero(plaintext);
+    }
+  }
+
+  private async buildSnapshotPayload(): Promise<Record<string, unknown>> {
+    const identity = await this.requireIdentity();
+    const ext = await this.loadExt();
+    const collected = await this.collectDelta(false);
+    const allMessages = await this.db.listMessagesSince(0, '', 10000);
+    return {
+      version: 1,
+      type: 'snapshot',
+      deviceIdHex: bytesToHex(identity.deviceId),
+      exportedAtMs: Date.now(),
+      deviceIdentity: serializeIdentityObject(identity),
+      user: ext.user,
+      directory: ext.directory,
+      groups: Object.values(ext.groups),
+      contacts: collected.payload['contacts'],
+      conversations: collected.payload['conversations'],
+      peerDevices: collected.payload['peerDevices'],
+      messages: allMessages,
+      mediaHashes: await this.mediaStore.listHashes(),
+    };
+  }
+
+  private async backupCreateSnapshotRpc(): Promise<{ payload: Record<string, unknown> }> {
+    return { payload: await this.buildSnapshotPayload() };
+  }
+
+  private async applyStatePayload(
+    payload: Record<string, unknown>,
+    withIdentity: boolean,
+  ): Promise<{ messages: number; contacts: number; conversations: number; groups: number; peerDevices: number; identityRestored: boolean }> {
+    let identityRestored = false;
+    if (withIdentity && payload['deviceIdentity'] !== undefined) {
+      await this.db.saveIdentity(parseDeviceIdentityObject(payload['deviceIdentity']));
+      identityRestored = true;
+    }
+    const ext = await this.loadExt();
+    let extDirty = false;
+
+    const rawUser = payload['user'];
+    if (typeof rawUser === 'object' && rawUser !== null) {
+      const u = rawUser as Record<string, unknown>;
+      const userIdHex = u['userIdHex'];
+      const pubHex = u['userEd25519PublicKeyHex'];
+      const privHex = u['userEd25519PrivateKeyHex'];
+      if (typeof userIdHex === 'string' && typeof pubHex === 'string' && /^[0-9a-fA-F]{64}$/.test(pubHex)) {
+        const derived = await deriveUserId(hexToBytes(pubHex));
+        if (bytesToHex(derived) === userIdHex.toLowerCase()) {
+          let ownCertificate: DeviceCertificate | null = null;
+          try {
+            ownCertificate = u['ownCertificate'] != null ? parseDeviceCertificate(u['ownCertificate']) : null;
+          } catch { ownCertificate = null; }
+          ext.user = {
+            userIdHex: userIdHex.toLowerCase(),
+            userEd25519PublicKeyHex: pubHex.toLowerCase(),
+            userEd25519PrivateKeyHex: typeof privHex === 'string' && /^[0-9a-fA-F]{128}$/.test(privHex) ? privHex.toLowerCase() : null,
+            ownCertificate,
+          };
+          extDirty = true;
+        }
+      }
+    }
+
+    if (payload['directory'] !== undefined) {
+      ext.directory = await this.mergeVerifiedDirectory(ext.directory, payload['directory'], Date.now());
+      extDirty = true;
+    }
+
+    let groupsApplied = 0;
+    if (Array.isArray(payload['groups'])) {
+      for (const raw of payload['groups'] as unknown[]) {
+        try {
+          const meta = parseSignedGroupMetadata(raw);
+          if (!(await verifyGroupMetadata(meta))) continue;
+          const key = meta.groupIdHex.toLowerCase();
+          const existing = ext.groups[key];
+          if (existing === undefined || meta.epoch >= existing.epoch) {
+            ext.groups[key] = meta;
+            groupsApplied += 1;
+          }
+        } catch { /* skip invalid group */ }
+      }
+      if (groupsApplied > 0) extDirty = true;
+    }
+    if (extDirty) await this.saveExt(ext);
+
+    let contactsApplied = 0;
+    if (Array.isArray(payload['contacts'])) {
+      for (const raw of payload['contacts'] as unknown[]) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const c = raw as Record<string, unknown>;
+        if (typeof c['peerUserId'] !== 'string' || typeof c['displayName'] !== 'string') continue;
+        await this.db.upsertContact({
+          peerUserId: c['peerUserId'],
+          displayName: c['displayName'],
+          verified: c['verified'] === true,
+          safetyNumber: typeof c['safetyNumber'] === 'string' ? c['safetyNumber'] : null,
+        }).then(() => { contactsApplied += 1; }).catch(() => undefined);
+      }
+    }
+
+    let conversationsApplied = 0;
+    if (Array.isArray(payload['conversations'])) {
+      for (const raw of payload['conversations'] as unknown[]) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const c = raw as Record<string, unknown>;
+        if (typeof c['id'] !== 'string' || typeof c['kind'] !== 'string') continue;
+        await this.db.upsertConversation({
+          id: c['id'],
+          kind: c['kind'],
+          title: typeof c['title'] === 'string' ? c['title'] : null,
+          lastMessagePreview: typeof c['lastMessagePreview'] === 'string' ? c['lastMessagePreview'] : null,
+          unreadCount: typeof c['unreadCount'] === 'number' ? c['unreadCount'] : 0,
+          updatedAt: typeof c['updatedAt'] === 'number' ? c['updatedAt'] : undefined,
+          lastMessageAt: typeof c['lastMessageAt'] === 'number' ? c['lastMessageAt'] : null,
+        }).then(() => { conversationsApplied += 1; }).catch(() => undefined);
+      }
+    }
+
+    let peerDevicesApplied = 0;
+    if (Array.isArray(payload['peerDevices'])) {
+      for (const raw of payload['peerDevices'] as unknown[]) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const d = raw as Record<string, unknown>;
+        const deviceIdHex = typeof d['deviceIdHex'] === 'string' ? d['deviceIdHex'] : d['deviceId'];
+        if (typeof deviceIdHex !== 'string') continue;
+        await this.db.upsertPeerDevice({
+          deviceId: deviceIdHex,
+          userId: typeof d['userId'] === 'string' ? d['userId'] : null,
+          ed25519PubKeyHex: typeof d['ed25519PubKeyHex'] === 'string' ? d['ed25519PubKeyHex'] : null,
+        }).then(() => { peerDevicesApplied += 1; }).catch(() => undefined);
+      }
+    }
+
+    let messagesApplied = 0;
+    if (Array.isArray(payload['messages'])) {
+      for (const raw of payload['messages'] as unknown[]) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const m = raw as Record<string, unknown>;
+        const senderDeviceId = typeof m['senderDeviceIdHex'] === 'string' ? m['senderDeviceIdHex'] : m['senderDeviceId'];
+        if (typeof m['id'] !== 'string' || typeof m['conversationId'] !== 'string' ||
+          typeof senderDeviceId !== 'string' || typeof m['createdAt'] !== 'number' ||
+          typeof m['kind'] !== 'string') continue;
+        await this.db.putMessage({
+          id: m['id'],
+          conversationId: m['conversationId'],
+          senderDeviceId,
+          createdAt: m['createdAt'],
+          status: typeof m['status'] === 'string' ? m['status'] : 'delivered',
+          kind: m['kind'],
+          payload: m['payload'] ?? null,
+        }).then(() => { messagesApplied += 1; }).catch(() => undefined);
+      }
+    }
+
+    return {
+      messages: messagesApplied,
+      contacts: contactsApplied,
+      conversations: conversationsApplied,
+      groups: groupsApplied,
+      peerDevices: peerDevicesApplied,
+      identityRestored,
+    };
+  }
+
+  private async backupDecryptAndApplyRpc(p: Record<string, unknown>): Promise<{
+    kind: string;
+    messages: number;
+    contacts: number;
+    conversations: number;
+    groups: number;
+    peerDevices: number;
+    identityRestored: boolean;
+  }> {
+    const bytes = bytesParam(p, 'bytes', 'bytesHex');
+    const applyAs = reqString(p, 'applyAs');
+    const { kind, plaintext } = await this.openChunk(bytes);
+    if (applyAs === 'log' && kind !== 'log') throw new Error('backup: snapshot chunk cannot apply as log');
+    if (applyAs === 'snapshot' && kind !== 'snapshot') throw new Error('backup: log chunk cannot apply as snapshot');
+    let payload: unknown;
+    try {
+      payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
+    } catch {
+      memzero(plaintext);
+      throw new Error('backup: invalid chunk payload');
+    }
+    memzero(plaintext);
+    if (typeof payload !== 'object' || payload === null) throw new Error('backup: invalid chunk payload');
+    const obj = payload as Record<string, unknown>;
+    if (obj['version'] !== 1) throw new Error('backup: unsupported chunk payload');
+    if (applyAs === 'snapshot' && obj['type'] !== 'snapshot') throw new Error('backup: invalid snapshot payload');
+    if (applyAs === 'log' && obj['type'] !== 'delta') throw new Error('backup: invalid delta payload');
+    const counts = await this.applyStatePayload(obj, applyAs === 'snapshot');
+    return { kind, ...counts };
+  }
+
+  private async backupDecryptAndImportMediaRpc(p: Record<string, unknown>): Promise<{ hashHex: string; size: number }> {
+    const bytes = bytesParam(p, 'bytes', 'bytesHex');
+    const expected = reqString(p, 'expectedHashHex').toLowerCase();
+    const { kind, plaintext } = await this.openChunk(bytes);
+    if (kind !== 'media') {
+      memzero(plaintext);
+      throw new Error('backup: chunk is not media');
+    }
+    const size = plaintext.length;
+    const stored = await this.mediaStore.put(plaintext);
+    memzero(plaintext);
+    if (stored.hashHex !== expected) throw new Error('backup: media hash mismatch');
+    return { hashHex: stored.hashHex, size };
   }
 
   private async requireIdentity(): Promise<DeviceIdentity> {

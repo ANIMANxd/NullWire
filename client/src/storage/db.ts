@@ -252,6 +252,14 @@ export interface UserDirectoryEntry {
   revocations: DeviceRevocation[];
 }
 
+export interface StoredBackupState {
+  /** 'entropy' = 24-word recovery phrase encodes the key; 'argon2id' = passphrase-derived. */
+  mode: 'entropy' | 'argon2id';
+  saltHex: string | null;
+  /** Backup master key sealed under the vault master key (nonce‖ct hex). */
+  sealedKeyHex: string;
+}
+
 export interface IdentityExtension {
   user: StoredUserIdentity | null;
   /** userIdHex → certified device set for that user (self + contacts). */
@@ -259,10 +267,12 @@ export interface IdentityExtension {
   /** groupIdHex → signed group metadata. */
   groups: Record<string, SignedGroupMetadata>;
   pendingLinkEphemeralPrivateKeyHex: string | null;
+  /** Backup key custody (Prompt 10); null until a backup key is created/adopted. */
+  backup: StoredBackupState | null;
 }
 
 export function emptyIdentityExtension(): IdentityExtension {
-  return { user: null, directory: {}, groups: {}, pendingLinkEphemeralPrivateKeyHex: null };
+  return { user: null, directory: {}, groups: {}, pendingLinkEphemeralPrivateKeyHex: null, backup: null };
 }
 
 // --- backend resolution ------------------------------------------------------------
@@ -520,7 +530,7 @@ export class VaultDatabase {
     const existingRaw = await this.readIdentityRaw();
     const preserved: Record<string, unknown> = {};
     if (existingRaw !== null) {
-      for (const key of ['user', 'directory', 'groups', 'pendingLinkEphemeralPrivateKeyHex']) {
+      for (const key of ['user', 'directory', 'groups', 'pendingLinkEphemeralPrivateKeyHex', 'backup']) {
         if (key in existingRaw) preserved[key] = existingRaw[key];
       }
     }
@@ -616,11 +626,19 @@ export class VaultDatabase {
         ? (raw['user'] as StoredUserIdentity)
         : null;
     const pending = raw['pendingLinkEphemeralPrivateKeyHex'];
+    const backupRaw = raw['backup'];
+    const backup =
+      typeof backupRaw === 'object' && backupRaw !== null &&
+      ((backupRaw as StoredBackupState).mode === 'entropy' || (backupRaw as StoredBackupState).mode === 'argon2id') &&
+      typeof (backupRaw as StoredBackupState).sealedKeyHex === 'string'
+        ? (backupRaw as StoredBackupState)
+        : null;
     return {
       user,
       directory,
       groups,
       pendingLinkEphemeralPrivateKeyHex: typeof pending === 'string' ? pending : null,
+      backup,
     };
   }
 
@@ -634,6 +652,7 @@ export class VaultDatabase {
     raw['directory'] = ext.directory;
     raw['groups'] = ext.groups;
     raw['pendingLinkEphemeralPrivateKeyHex'] = ext.pendingLinkEphemeralPrivateKeyHex;
+    raw['backup'] = ext.backup;
     const blob = await this.encryptJson('identity_state', '1', raw);
     await this.backend.put('identity_state', '1', {
       id: 1,
@@ -720,19 +739,34 @@ export class VaultDatabase {
     };
   }
 
-  async getPeerDevice(deviceId: string): Promise<PeerDeviceRecord | null> {
-    const row = await this.backend.get('peer_devices', deviceId);
-    if (row === null) {
-      return null;
-    }
+  private async peerDeviceFromRow(row: RawRecord): Promise<PeerDeviceRecord> {
+    const deviceId = String(row['device_id']);
     const enc = row['session_state_enc'];
     return {
-      deviceId: String(row['device_id']),
+      deviceId,
       userId: (row['user_id'] as string | null) ?? null,
       ed25519PubKeyHex: (row['ed25519_pubkey'] as string | null) ?? null,
       sessionStateEnc: typeof enc === 'string' ? await this.decryptBytes('peer_devices', deviceId, enc) : null,
       updatedAt: row['updated_at'] as number,
     };
+  }
+
+  async getPeerDevice(deviceId: string): Promise<PeerDeviceRecord | null> {
+    const row = await this.backend.get('peer_devices', deviceId);
+    if (row === null) {
+      return null;
+    }
+    return this.peerDeviceFromRow(row);
+  }
+
+  /** All peer device rows (worker-side; sessions decrypted for in-worker use). */
+  async listPeerDevices(): Promise<PeerDeviceRecord[]> {
+    const out: PeerDeviceRecord[] = [];
+    for (const { record } of await this.backend.scan('peer_devices')) {
+      out.push(await this.peerDeviceFromRow(record));
+    }
+    out.sort((a, b) => compareBytes(utf8Encode(a.deviceId), utf8Encode(b.deviceId)));
+    return out;
   }
 
   // --- conversations ------------------------------------------------------------------------
@@ -862,6 +896,33 @@ export class VaultDatabase {
       page.push(await this.messageFromRow(row));
     }
     return page;
+  }
+
+  /**
+   * Backup cursor scan (Prompt 10): messages strictly after the
+   * (created_at, id) cursor, ascending. Used by delta collection.
+   */
+  async listMessagesSince(afterTs: number, afterId: string, limit = 500): Promise<MessageRecord[]> {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new Error('vault: invalid page limit');
+    }
+    const rows = (await this.backend.scan('messages'))
+      .map((entry) => entry.record)
+      .filter((row) => {
+        const ts = row['created_at'] as number;
+        const id = String(row['id']);
+        return ts > afterTs || (ts === afterTs && compareBytes(utf8Encode(id), utf8Encode(afterId)) > 0);
+      });
+    rows.sort((a, b) => {
+      const byTime = (a['created_at'] as number) - (b['created_at'] as number);
+      if (byTime !== 0) return byTime;
+      return compareBytes(utf8Encode(String(a['id'])), utf8Encode(String(b['id'])));
+    });
+    const out: MessageRecord[] = [];
+    for (const row of rows.slice(0, limit)) {
+      out.push(await this.messageFromRow(row));
+    }
+    return out;
   }
 
   async updateMessageStatus(id: string, status: MessageStatus): Promise<boolean> {

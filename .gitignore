@@ -8,6 +8,9 @@ server/nullwire-relay
 server/nullwire-relay.exe
 *.test
 
+# Tauri build output
+desktop/src-tauri/target/
+
 # Local tooling / OS noise
 *.log
 .DS_Store

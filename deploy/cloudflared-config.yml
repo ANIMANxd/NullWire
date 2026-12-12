@@ -1,0 +1,26 @@
+# Cloudflare Tunnel template for a home Raspberry Pi / old laptop:
+# zero open ports, no public IP needed. The relay itself stays bound to
+# loopback (127.0.0.1:8080); cloudflared dials OUT to Cloudflare's edge.
+#
+# One-time setup (see docs/DEPLOY.md):
+#   cloudflared tunnel login
+#   cloudflared tunnel create nullwire
+#   # put the printed credentials-file path + tunnel UUID below,
+#   # create a proxied DNS record chat.example.com -> <tunnel-id>.cfargotunnel.com
+#   sudo cp deploy/cloudflared-config.yml /etc/cloudflared/config.yml
+#   sudo cloudflared service install
+#   sudo systemctl enable --now cloudflared
+
+tunnel: <your-tunnel-uuid>
+credentials-file: /root/.cloudflared/<your-tunnel-uuid>.json
+protocol: quic
+
+ingress:
+  # Web app + WSS relay on one hostname (path /ws is upgraded by the relay).
+  - hostname: chat.example.com
+    service: http://127.0.0.1:8080
+    originRequest:
+      httpHostHeader: chat.example.com
+      noHappyEyeballs: true
+  # Catch-all is required by cloudflared.
+  - service: http_status:404

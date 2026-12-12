@@ -15,6 +15,11 @@
 
 import { bytesToHex, hexToBytes } from '../crypto/bytes';
 import { payloadText } from '../ui/format';
+import { BackupSyncEngine } from '../backup/syncEngine';
+import { GoogleDriveAdapter, GOOGLE_DRIVE_CLIENT_ID } from '../backup/googleDriveAdapter';
+import { LocalVaultAdapter } from '../backup/localVaultAdapter';
+import { OffAdapter } from '../backup/offAdapter';
+import { KEYCHECK_PATH, type BackupAdapter, type BackupMode } from '../backup/types';
 import { MessagingService, SMALL_MEDIA_MAX_BYTES, type SendMediaResult } from './messaging';
 import { encodeContactCard, parseContactCard, type ContactCard } from './contactCard';
 import { INVITE_TOKEN_RE, WsClient, normalizeWsUrl, type ConnectionState, type WsSocketLike } from '../transport/wsClient';
@@ -204,6 +209,25 @@ export class ChatStore {
   pushState = $state<PushUiState>('off');
   pushBusy = $state(false);
   pushMessage = $state<string | null>(null);
+
+  /** Backup state (Prompt 10). */
+  backupMode = $state<BackupMode>('off');
+  backupWifiOnly = $state(true);
+  backupIncludeMedia = $state(false);
+  backupBusy = $state(false);
+  backupNotice = $state<string | null>(null);
+  backupError = $state<string | null>(null);
+  backupHasKey = $state(false);
+  backupKeyMode = $state<'entropy' | 'argon2id' | null>(null);
+  backupUnlocked = $state(false);
+  backupPendingBytes = $state<number | null>(null);
+  backupPendingMessages = $state(0);
+  driveConnected = $state(false);
+  readonly driveConfigured: boolean = GOOGLE_DRIVE_CLIENT_ID.length > 0;
+  recoveryPhrase = $state<string | null>(null);
+  storageEstimate = $state<{ usage: number; quota: number } | null>(null);
+  private localVaultAdapter: LocalVaultAdapter | null = null;
+  private driveAdapter: GoogleDriveAdapter | null = null;
 
   /** Multi-device / group state (Prompt 09). */
   ownUserIdHex = $state<string | null>(null);
@@ -427,6 +451,8 @@ export class ChatStore {
 
       await this.refreshConversations();
       await this.refreshDeviceState();
+      await this.completeDriveAuthIfPending().catch(() => undefined);
+      void this.loadBackupSettings();
       // Fire-and-forget: push detection must never delay first paint
       // (in dev there is no SW and detection simply times out to null).
       void this.refreshPushState();
@@ -730,6 +756,301 @@ export class ChatStore {
     await this.vault.revokeDevice(deviceIdHex, 'revoked by owner');
     await this.refreshDeviceState();
     await this.announceOwnDevices();
+  }
+
+  // --- zero-knowledge backup (Prompt 10) -------------------------------------
+
+  private backupAdapter(): BackupAdapter {
+    if (this.backupMode === 'drive') {
+      this.driveAdapter ??= new GoogleDriveAdapter();
+      return this.driveAdapter;
+    }
+    if (this.backupMode === 'local') {
+      this.localVaultAdapter ??= new LocalVaultAdapter();
+      return this.localVaultAdapter;
+    }
+    return new OffAdapter();
+  }
+
+  private backupEngine(): BackupSyncEngine | null {
+    if (this.vault === null || this.own === null) return null;
+    return new BackupSyncEngine({
+      vault: this.vault,
+      adapter: this.backupAdapter(),
+      settings: { mode: this.backupMode, wifiOnly: this.backupWifiOnly, includeMedia: this.backupIncludeMedia },
+      deviceIdHex: this.own.deviceIdHex,
+    });
+  }
+
+  async loadBackupSettings(): Promise<void> {
+    if (this.vault === null) return;
+    try {
+      const [mode, wifi, media] = await Promise.all([
+        this.vault.getSyncWatermark('backupMode').catch(() => null),
+        this.vault.getSyncWatermark('backupWifiOnly').catch(() => null),
+        this.vault.getSyncWatermark('backupIncludeMedia').catch(() => null),
+      ]);
+      if (mode === 'off' || mode === 'drive' || mode === 'local') this.backupMode = mode;
+      if (wifi !== null) this.backupWifiOnly = wifi === '1';
+      if (media !== null) this.backupIncludeMedia = media === '1';
+      const status = await this.vault.backupKeyStatus().catch(() => null);
+      if (status !== null) {
+        this.backupHasKey = status.hasKey;
+        this.backupKeyMode = status.mode === 'entropy' || status.mode === 'argon2id' ? status.mode : null;
+        this.backupUnlocked = status.unlocked;
+      }
+      if (this.driveAdapter !== null) this.driveConnected = this.driveAdapter.isConnected();
+    } catch { /* keep defaults */ }
+    await this.refreshStorageEstimate();
+    await this.refreshBackupPending();
+  }
+
+  async refreshBackupPending(): Promise<void> {
+    if (this.vault === null || !this.backupHasKey) {
+      this.backupPendingBytes = null;
+      this.backupPendingMessages = 0;
+      return;
+    }
+    try {
+      const est = await this.vault.backupPendingEstimate({ includeMedia: this.backupIncludeMedia });
+      this.backupPendingBytes = est.totalBytes;
+      this.backupPendingMessages = est.pendingMessages;
+    } catch {
+      this.backupPendingBytes = null;
+    }
+  }
+
+  async refreshStorageEstimate(): Promise<void> {
+    try {
+      const est = await globalThis.navigator?.storage?.estimate?.();
+      if (est !== undefined) {
+        this.storageEstimate = { usage: est.usage ?? 0, quota: est.quota ?? 0 };
+      }
+    } catch { /* estimate unsupported */ }
+  }
+
+  async setBackupMode(mode: BackupMode): Promise<void> {
+    this.backupMode = mode;
+    this.backupError = null;
+    await this.vault?.setSyncWatermark('backupMode', mode).catch(() => undefined);
+    if (mode === 'drive') {
+      const adapter = this.backupAdapter() as GoogleDriveAdapter;
+      this.driveConnected = adapter.isConnected();
+      if (!adapter.isConfigured()) {
+        this.backupError = 'Google Drive is not configured in this build (set VITE_GOOGLE_DRIVE_CLIENT_ID — see docs/DEPLOY.md).';
+      }
+    }
+    await this.refreshBackupPending();
+  }
+
+  async setBackupWifiOnly(v: boolean): Promise<void> {
+    this.backupWifiOnly = v;
+    await this.vault?.setSyncWatermark('backupWifiOnly', v ? '1' : '0').catch(() => undefined);
+  }
+
+  async setBackupIncludeMedia(v: boolean): Promise<void> {
+    this.backupIncludeMedia = v;
+    await this.vault?.setSyncWatermark('backupIncludeMedia', v ? '1' : '0').catch(() => undefined);
+    await this.refreshBackupPending();
+  }
+
+  /** Complete a Drive OAuth redirect if the app was reopened with ?code&state. */
+  async completeDriveAuthIfPending(): Promise<void> {
+    if (typeof globalThis.location === 'undefined') return;
+    const params = new URLSearchParams(globalThis.location.search);
+    const code = params.get('code');
+    const state = params.get('state');
+    if (code === null || state === null) return;
+    this.driveAdapter ??= new GoogleDriveAdapter();
+    try {
+      await this.driveAdapter.completeAuth(code, state);
+      this.driveConnected = true;
+      this.backupNotice = 'Google Drive connected (appDataFolder only).';
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'Google Drive connection failed.';
+    } finally {
+      try {
+        globalThis.history?.replaceState({}, '', globalThis.location.pathname);
+      } catch { /* non-fatal */ }
+    }
+  }
+
+  /** Begin Drive OAuth (returns the URL for the caller to navigate to). */
+  async connectGoogleDrive(): Promise<string | null> {
+    this.driveAdapter ??= new GoogleDriveAdapter();
+    try {
+      return await this.driveAdapter.beginAuthUrl();
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'Google Drive connection failed.';
+      return null;
+    }
+  }
+
+  private async afterBackupKeyReady(notice: string): Promise<void> {
+    const status = await this.vault?.backupKeyStatus().catch(() => null);
+    if (status !== null && status !== undefined) {
+      this.backupHasKey = status.hasKey;
+      this.backupKeyMode = status.mode === 'entropy' || status.mode === 'argon2id' ? status.mode : null;
+      this.backupUnlocked = status.unlocked;
+    }
+    this.backupNotice = notice;
+    await this.refreshBackupPending();
+    if (this.backupMode !== 'off') {
+      await this.syncBackup().catch(() => undefined);
+    }
+  }
+
+  async createBackupPhrase(): Promise<void> {
+    if (this.vault === null || this.backupBusy) return;
+    this.backupBusy = true;
+    this.backupError = null;
+    try {
+      const r = await this.vault.backupCreate({ mode: 'phrase' });
+      this.recoveryPhrase = r.mnemonic ?? null;
+      await this.afterBackupKeyReady('Recovery phrase created — write it down somewhere safe. Anyone with these words can restore your backup.');
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'Could not create a recovery phrase.';
+    } finally {
+      this.backupBusy = false;
+    }
+  }
+
+  async createBackupPassphrase(passphrase: string): Promise<void> {
+    if (this.vault === null || this.backupBusy) return;
+    this.backupBusy = true;
+    this.backupError = null;
+    try {
+      await this.vault.backupCreate({ mode: 'passphrase', passphrase });
+      await this.afterBackupKeyReady('Backup passphrase set. You will need it to restore on a new device.');
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'Could not set a backup passphrase.';
+    } finally {
+      this.backupBusy = false;
+    }
+  }
+
+  async viewRecoveryPhrase(): Promise<void> {
+    if (this.vault === null) return;
+    this.backupError = null;
+    try {
+      this.recoveryPhrase = await this.vault.backupShowMnemonic();
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'No recovery phrase is available.';
+    }
+  }
+
+  private async unlockBackup(input: { passphrase?: string; mnemonic?: string }): Promise<void> {
+    if (this.vault === null || this.backupBusy) return;
+    this.backupBusy = true;
+    this.backupError = null;
+    try {
+      const keycheck = await this.backupAdapter().download(KEYCHECK_PATH);
+      if (keycheck === null) {
+        throw new Error('No backup found in this destination yet — sync from another device first, or load a .vault file.');
+      }
+      await this.vault.backupVerifyKeyCheck({ keycheckBytes: keycheck, ...input });
+      const status = await this.vault.backupKeyStatus();
+      this.backupHasKey = status.hasKey;
+      this.backupKeyMode = status.mode === 'entropy' || status.mode === 'argon2id' ? status.mode : null;
+      this.backupUnlocked = status.unlocked;
+      this.backupNotice = 'Backup unlocked.';
+      await this.refreshBackupPending();
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'Could not unlock the backup.';
+    } finally {
+      this.backupBusy = false;
+    }
+  }
+
+  async unlockBackupWithPassphrase(passphrase: string): Promise<void> {
+    await this.unlockBackup({ passphrase });
+  }
+
+  async unlockBackupWithMnemonic(mnemonic: string): Promise<void> {
+    await this.unlockBackup({ mnemonic });
+  }
+
+  async syncBackup(): Promise<void> {
+    const engine = this.backupEngine();
+    if (engine === null || this.backupBusy) return;
+    this.backupBusy = true;
+    this.backupError = null;
+    try {
+      const r = await engine.syncNow();
+      if (r.skippedReason === 'off') {
+        this.backupNotice = 'Backup is off (Local Only) — nothing was uploaded.';
+      } else if (r.skippedReason === 'wifi-only') {
+        this.backupNotice = 'Sync skipped: Wi-Fi Only Sync is on and this device is not on Wi-Fi.';
+      } else if (r.skippedReason === 'offline') {
+        this.backupNotice = 'Sync skipped: you are offline.';
+      } else {
+        this.backupNotice =
+          `Sync complete: ${r.uploadedLogs} log(s), ${r.uploadedMedia} media file(s)` +
+          `${r.skippedMedia > 0 ? `, ${r.skippedMedia} already backed up` : ''}` +
+          `${r.keycheckUploaded ? ', keycheck created' : ''}.`;
+      }
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'Backup sync failed.';
+    } finally {
+      this.backupBusy = false;
+      await this.refreshBackupPending();
+    }
+  }
+
+  /** Load a .vault archive (local mode) so it can be unlocked/restored/downloaded. */
+  async loadLocalVaultBytes(bytes: Uint8Array): Promise<void> {
+    try {
+      this.localVaultAdapter = new LocalVaultAdapter(bytes);
+      if (this.backupMode !== 'local') {
+        this.backupMode = 'local';
+        await this.vault?.setSyncWatermark('backupMode', 'local').catch(() => undefined);
+      }
+      this.backupNotice = `Loaded .vault archive (${this.localVaultAdapter.entryCount} chunks). Unlock it, then Restore.`;
+      this.backupError = null;
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'Could not load that .vault file.';
+    }
+  }
+
+  /** Serialize the in-memory local archive for download/share (local mode). */
+  downloadLocalVaultBytes(): Uint8Array | null {
+    return this.localVaultAdapter?.serialize() ?? null;
+  }
+
+  async restoreBackup(): Promise<{
+    messages: number;
+    contacts: number;
+    conversations: number;
+    groups: number;
+    mediaImported: number;
+    identityRestored: boolean;
+  } | null> {
+    const engine = this.backupEngine();
+    if (engine === null || this.backupBusy) return null;
+    this.backupBusy = true;
+    this.backupError = null;
+    try {
+      const r = await engine.restore();
+      this.backupNotice =
+        `Restore complete: ${r.messages} messages, ${r.contacts} contacts, ${r.groups} groups, ${r.mediaImported} media files` +
+        `${r.identityRestored ? ' (device identity restored — reloading)' : ''}.`;
+      await this.refreshConversations();
+      await this.refreshDeviceState();
+      await this.loadBackupSettings();
+      return r;
+    } catch (e) {
+      this.backupError = e instanceof Error ? e.message : 'Restore failed.';
+      return null;
+    } finally {
+      this.backupBusy = false;
+    }
+  }
+
+  async clearMediaCache(): Promise<number> {
+    if (this.vault === null) return 0;
+    const { removed } = await this.vault.mediaClearAll();
+    await this.refreshStorageEstimate();
+    return removed;
   }
 
   /** Own shareable contact card (v2 multi-device when a UserIdentity exists). */

@@ -1,0 +1,41 @@
+# NullWire relay — zero-disk systemd unit (Linux VM / Raspberry Pi).
+# Install:
+#   sudo useradd --system --home /opt/nullwire nullwire 2>/dev/null || true
+#   sudo install -m 0755 nullwire-relay /usr/local/bin/nullwire-relay
+#   sudo mkdir -p /opt/nullwire/web && cp -r client/dist/* /opt/nullwire/web/
+#   sudo cp deploy/nullwire-relay.service /etc/systemd/system/
+#   sudoedit /opt/nullwire/relay.env     # secrets: see docs/DEPLOY.md (chmod 600)
+#   sudo systemctl daemon-reload && sudo systemctl enable --now nullwire-relay
+#
+# To also embed the TURN server (symmetric-NAT calls), add to ExecStart:
+#   --enable-turn --turn-advertise YOUR_PUBLIC_HOST:3478
+# and open UDP 3478 in your firewall.
+
+[Unit]
+Description=NullWire zero-disk relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nullwire
+Group=nullwire
+EnvironmentFile=-/opt/nullwire/relay.env
+ExecStart=/usr/local/bin/nullwire-relay serve --addr 127.0.0.1:8080 --static-dir /opt/nullwire/web
+Restart=on-failure
+RestartSec=3s
+
+# Zero-disk enforcement at the OS level: the relay process cannot write
+# anywhere (its binary, state and logs are memory-only by design too).
+ProtectSystem=strict
+ReadOnlyPaths=/
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=512M
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
