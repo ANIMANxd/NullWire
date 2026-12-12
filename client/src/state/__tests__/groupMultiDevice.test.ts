@@ -11,7 +11,8 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { bytesToHex, hexToBytes } from '../../crypto/bytes';
+import { bytesToHex, hexToBytes, utf8Encode } from '../../crypto/bytes';
+import { buildEnvelope } from '../../transport/envelope';
 import {
   FrameType,
   PROTOCOL_VERSION,
@@ -498,6 +499,93 @@ describe('Prompt 09: 3-user × 5-device group mesh', () => {
         device.ws.close();
         await device.service.close();
       }
+    }
+  }, 60_000);
+
+  it('simultaneous-open heal: announcements never initiate; crossed sessions recover', async () => {
+    const bus = new Bus();
+    const x = await makeDevice('X Phone', 'd1'.repeat(32), bus);
+    const y = await makeDevice('Y Phone', 'd2'.repeat(32), bus);
+    try {
+      await x.messaging.init();
+      await y.messaging.init();
+      await connectDevice(x, bus);
+      await connectDevice(y, bus);
+
+      // Directory announcements must NOT open a session (regression: eager
+      // announce-on-connect from both sides cross-overwrote ratchet
+      // sessions on real devices, rejecting every later message).
+      expect(await x.messaging.announceOwnDevicesTo(y.deviceIdHex)).toBe(false);
+      expect(await x.messaging.hasSession(y.deviceIdHex)).toBe(false);
+      expect(bus.sentLog.filter((e) => e.to === y.deviceIdHex)).toHaveLength(0);
+
+      // Manually cross the sessions: BOTH sides initiate X3DH to each other
+      // (the legacy simultaneous-open state stuck real devices in).
+      const bundleY = await y.client.ensurePreKeys();
+      const initiatedByX = await x.client.initiateSession({
+        peerDeviceIdHex: y.deviceIdHex,
+        peerBundle: {
+          identityEd25519PublicKeyHex: bundleY.ed25519PublicKeyHex,
+          identityX25519PublicKeyHex: bundleY.x25519PublicKeyHex,
+          signedPreKeyPublicKeyHex: bundleY.signedPreKeyPublicKeyHex,
+          signedPreKeySignatureHex: bundleY.signedPreKeySignatureHex,
+          oneTimePreKey: bundleY.oneTimePreKeys[0] ?? null,
+        },
+      });
+      const bundleX = await x.client.ensurePreKeys();
+      await y.client.initiateSession({
+        peerDeviceIdHex: x.deviceIdHex,
+        peerBundle: {
+          identityEd25519PublicKeyHex: bundleX.ed25519PublicKeyHex,
+          identityX25519PublicKeyHex: bundleX.x25519PublicKeyHex,
+          signedPreKeyPublicKeyHex: bundleX.signedPreKeyPublicKeyHex,
+          signedPreKeySignatureHex: bundleX.signedPreKeySignatureHex,
+          oneTimePreKey: bundleX.oneTimePreKeys[0] ?? null,
+        },
+      });
+
+      // X sends on its initiator session; Y's crossed initiator session
+      // cannot decrypt it directly — the bootstrap heal must recover it.
+      const envX = await x.client.encryptMessage(y.deviceIdHex, utf8Encode('crossed hello'));
+      const outerX = buildEnvelope({
+        ephemeralPublicKey: hexToBytes(initiatedByX.ephemeralPublicKeyHex),
+        initiatorX25519PublicKey: hexToBytes(bundleX.x25519PublicKeyHex),
+        initiatorEd25519PublicKey: hexToBytes(bundleX.ed25519PublicKeyHex),
+        oneTimePreKeyId: initiatedByX.usedOneTimePreKeyIdHex === null ? null : hexToBytes(initiatedByX.usedOneTimePreKeyIdHex),
+      }, envX);
+      const frameX = x.ws.buildMsgSendFrame({
+        msgId: random16(0x71),
+        targetDeviceId: hexToBytes(y.deviceIdHex),
+        senderDeviceId: hexToBytes(x.deviceIdHex),
+        envelope: outerX,
+      });
+      expect(x.ws.sendFrameBytes(frameX)).toBe(true);
+      await pollUntil('Y heals crossed session and decrypts', async () => {
+        const page = await y.client.getMessagesPage(x.deviceIdHex, null, 30);
+        return page.some((m) => (m.payload as { text?: string })?.text === 'crossed hello');
+      });
+
+      // Y replies on the healed responder session; X decrypts on its
+      // initiator receiving chain.
+      await y.messaging.sendText({
+        peerDeviceIdHex: x.deviceIdHex,
+        conversationId: x.deviceIdHex,
+        text: 'crossed reply',
+        idHex: '55'.repeat(16),
+      });
+      await pollUntil('X decrypts the reply on the healed session', async () => {
+        const page = await x.client.getMessagesPage(y.deviceIdHex, null, 30);
+        return page.some((m) => (m.payload as { text?: string })?.text === 'crossed reply');
+      });
+
+      // resetSession (the REJECTED-ack self-heal primitive) clears state.
+      await x.client.resetSession(y.deviceIdHex);
+      expect(await x.messaging.hasSession(y.deviceIdHex)).toBe(false);
+    } finally {
+      x.ws.close();
+      y.ws.close();
+      await x.service.close();
+      await y.service.close();
     }
   }, 60_000);
 });

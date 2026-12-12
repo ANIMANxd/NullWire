@@ -930,6 +930,12 @@ export class MessagingService {
   /** Announce own certified devices (+ revocations) to one peer device. */
   async announceOwnDevicesTo(peerDeviceIdHex: string): Promise<boolean> {
     const { ownDeviceId, ownHex } = await this.requireOwn();
+    // NEVER initiate a session for an announcement: eager X3DH-opens from
+    // both devices on connect used to cross-overwrite ratchet sessions
+    // (simultaneous-open), after which every message decrypt-failed and
+    // was REJECTED. Announcements ride existing sessions only; new
+    // contacts learn the directory via v2 cards / later connects.
+    if (!(await this.hasSession(peerDeviceIdHex))) return false;
     const directory = await this.loadDirectory();
     const ownUser = this.ownUserId(directory);
     if (ownUser === null) return false;
@@ -1003,9 +1009,13 @@ export class MessagingService {
   private async decryptParsed(peerDeviceIdHex: string, parsed: ParsedEnvelope): Promise<Uint8Array> {
     try {
       return await this.vault.decryptMessage(peerDeviceIdHex, parsed.ratchetEnvelope);
-    } catch (firstError) {
-      const noSession = firstError instanceof Error && /no session/i.test(firstError.message);
-      if (!noSession || parsed.x3dh === null) {
+    } catch {
+      // Heal crossed sessions (simultaneous-open legacy state): a frame
+      // carrying an X3DH bootstrap whose decryption fails under the
+      // current session may belong to a session this side overwrote.
+      // Rebuild the responder session from the bootstrap (the AEAD
+      // retry then authenticates it) instead of rejecting outright.
+      if (parsed.x3dh === null) {
         throw new Error('messaging: decryption failed');
       }
       await this.respondFromBootstrap(peerDeviceIdHex, parsed.x3dh, parsed.ratchetEnvelope);
@@ -1093,9 +1103,9 @@ export class MessagingService {
     let decrypted: Awaited<ReturnType<VaultClient['decryptMediaMessage']>>;
     try {
       decrypted = await attempt();
-    } catch (firstError) {
-      const noSession = firstError instanceof Error && /no session/i.test(firstError.message);
-      if (!noSession || parsed.x3dh === null) {
+    } catch {
+      // Heal crossed sessions from the bootstrap (see decryptParsed).
+      if (parsed.x3dh === null) {
         return 'rejected';
       }
       try {
@@ -1311,21 +1321,33 @@ export class MessagingService {
   async handleAck(ackedMsgId: Uint8Array, status: 'DELIVERED' | 'REJECTED'): Promise<string | null> {
     const ackedHex = bytesToHex(ackedMsgId);
     let midHex: string | null = null;
+    let targetDeviceHex: string | null = null;
     try {
       const outbox = await this.vault.listOutbox();
       for (const entry of outbox) {
         let frameMatches = false;
+        let entryTarget: string | null = null;
         try {
-          frameMatches = bytesToHex(decodeFrame(entry.frame).msgId) === ackedHex;
+          const decoded = decodeFrame(entry.frame);
+          frameMatches = bytesToHex(decoded.msgId) === ackedHex;
+          entryTarget = bytesToHex(decoded.targetDeviceId);
         } catch { /* not a frame entry */ }
         const idMatches = entry.id === ackedHex || entry.id.startsWith(`${ackedHex}:`);
         if (frameMatches || idMatches) {
           midHex = entry.id.split(':')[0] ?? ackedHex;
+          targetDeviceHex = entryTarget;
           await this.vault.removeOutbox(entry.id).catch(() => undefined);
           break;
         }
       }
     } catch { /* fall through to legacy interpretation */ }
+    if (status === 'REJECTED' && targetDeviceHex !== null && targetDeviceHex.toLowerCase() !== (this.ownDeviceIdHex?.toLowerCase() ?? '')) {
+      // The receiver could not decrypt under the current session state
+      // (crossed simultaneous-open sessions). Forget our session for
+      // this peer so the NEXT send re-initiates with a fresh bootstrap,
+      // which the receiver's heal path then accepts.
+      await this.vault.resetSession(targetDeviceHex).catch(() => undefined);
+    }
     if (midHex === null) midHex = ackedHex;
     await this.vault.updateMessageStatus(midHex, status === 'DELIVERED' ? 'delivered' : 'failed')
       .catch(() => undefined);

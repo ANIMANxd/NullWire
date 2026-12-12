@@ -498,6 +498,11 @@ export class VaultClient {
     return this.call<{ ok: boolean }>('respondSession', params);
   }
 
+  /** Forget a peer ratchet session (Prompt 10 heal path after REJECTED acks). */
+  resetSession(peerDeviceIdHex: string): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('resetSession', { peerDeviceIdHex });
+  }
+
   async encryptMessage(peerDeviceIdHex: string, plaintext: Uint8Array): Promise<Uint8Array> {
     const result = await this.call<{ envelopeHex: string }>('encryptMessage', {
       peerDeviceIdHex,

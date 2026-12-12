@@ -594,6 +594,12 @@ export class VaultService {
         return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.initiateSession(p));
       case 'respondSession':
         return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.respondSession(p));
+      case 'resetSession': {
+        const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+        this.sessions.delete(peerDeviceIdHex);
+        await this.db.upsertPeerDevice({ deviceId: peerDeviceIdHex, sessionStateEnc: null });
+        return { ok: true };
+      }
       case 'encryptMessage':
         return this.withSessionLock(reqString(p, 'peerDeviceIdHex'), () => this.encryptMessageRpc(p));
       case 'decryptMessage':
