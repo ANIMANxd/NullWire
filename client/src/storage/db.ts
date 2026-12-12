@@ -26,6 +26,8 @@
 import { open, seal } from '../crypto/aead';
 import { assertLength, bytesToHex, compareBytes, concatBytes, hexToBytes, utf8Encode } from '../crypto/bytes';
 import type { DeviceIdentity } from '../crypto/identity';
+import type { DeviceCertificate, DeviceRevocation } from '../crypto/deviceLink';
+import type { SignedGroupMetadata } from '../crypto/group';
 import { memzero } from '../crypto/kdf';
 import { initSodium } from '../crypto/sodium';
 import { IdbBackend, MemoryBackend, SqliteOpfsBackend, type RawBackend, type RawRecord } from './backend';
@@ -232,6 +234,35 @@ export interface OutboxRecord {
   createdAt: number;
   attempts: number;
   nextAttemptAt: number | null;
+}
+
+// --- multi-device / group extension (Prompt 09, sealed inside identity_state) ---
+
+export interface StoredUserIdentity {
+  userIdHex: string;
+  userEd25519PublicKeyHex: string;
+  /** Present only on the primary device that holds the User master key. */
+  userEd25519PrivateKeyHex: string | null;
+  ownCertificate: DeviceCertificate | null;
+}
+
+export interface UserDirectoryEntry {
+  userEd25519PublicKeyHex: string;
+  devices: DeviceCertificate[];
+  revocations: DeviceRevocation[];
+}
+
+export interface IdentityExtension {
+  user: StoredUserIdentity | null;
+  /** userIdHex → certified device set for that user (self + contacts). */
+  directory: Record<string, UserDirectoryEntry>;
+  /** groupIdHex → signed group metadata. */
+  groups: Record<string, SignedGroupMetadata>;
+  pendingLinkEphemeralPrivateKeyHex: string | null;
+}
+
+export function emptyIdentityExtension(): IdentityExtension {
+  return { user: null, directory: {}, groups: {}, pendingLinkEphemeralPrivateKeyHex: null };
 }
 
 // --- backend resolution ------------------------------------------------------------
@@ -468,8 +499,33 @@ export class VaultDatabase {
 
   // --- identity -----------------------------------------------------------------------
 
+  /**
+   * Read the raw decrypted identity blob object (device fields plus any
+   * Prompt 09 extension fields), or null when no row/probe decrypts.
+   */
+  private async readIdentityRaw(): Promise<Record<string, unknown> | null> {
+    const row = await this.backend.get('identity_state', '1');
+    if (row === null) return null;
+    try {
+      return await this.decryptJson<Record<string, unknown>>('identity_state', '1', String(row['encrypted_blob']));
+    } catch {
+      return null;
+    }
+  }
+
   async saveIdentity(identity: DeviceIdentity): Promise<void> {
+    // Preserve the Prompt 09 extension (user identity, device directory,
+    // groups, pending link ephemeral) across device-identity re-saves
+    // (prekey replenishment / OPK consumption rewrite this blob).
+    const existingRaw = await this.readIdentityRaw();
+    const preserved: Record<string, unknown> = {};
+    if (existingRaw !== null) {
+      for (const key of ['user', 'directory', 'groups', 'pendingLinkEphemeralPrivateKeyHex']) {
+        if (key in existingRaw) preserved[key] = existingRaw[key];
+      }
+    }
     const serialized = {
+      ...preserved,
       magic: VAULT_MAGIC,
       deviceIdHex: bytesToHex(identity.deviceId),
       ed25519: {
@@ -536,6 +592,54 @@ export class VaultDatabase {
         privateKey: hexToBytes(opk.privateKeyHex),
       })),
     };
+  }
+
+  /**
+   * Load the Prompt 09 extension (user identity / device directory /
+   * groups) from the sealed identity blob. Absent fields default empty;
+   * the extension never contains plaintext device keys beyond the stored
+   * (already-sealed-blob) user private key on the primary device.
+   */
+  async loadIdentityExtension(): Promise<IdentityExtension> {
+    const raw = await this.readIdentityRaw();
+    if (raw === null) return emptyIdentityExtension();
+    const directory =
+      typeof raw['directory'] === 'object' && raw['directory'] !== null
+        ? (raw['directory'] as Record<string, UserDirectoryEntry>)
+        : {};
+    const groups =
+      typeof raw['groups'] === 'object' && raw['groups'] !== null
+        ? (raw['groups'] as Record<string, SignedGroupMetadata>)
+        : {};
+    const user =
+      typeof raw['user'] === 'object' && raw['user'] !== null
+        ? (raw['user'] as StoredUserIdentity)
+        : null;
+    const pending = raw['pendingLinkEphemeralPrivateKeyHex'];
+    return {
+      user,
+      directory,
+      groups,
+      pendingLinkEphemeralPrivateKeyHex: typeof pending === 'string' ? pending : null,
+    };
+  }
+
+  /** Replace the Prompt 09 extension fields, preserving device identity fields. */
+  async saveIdentityExtension(ext: IdentityExtension): Promise<void> {
+    const raw = await this.readIdentityRaw();
+    if (raw === null || raw['magic'] !== VAULT_MAGIC || raw['ed25519'] === undefined) {
+      throw new Error('vault: identity not initialized');
+    }
+    raw['user'] = ext.user;
+    raw['directory'] = ext.directory;
+    raw['groups'] = ext.groups;
+    raw['pendingLinkEphemeralPrivateKeyHex'] = ext.pendingLinkEphemeralPrivateKeyHex;
+    const blob = await this.encryptJson('identity_state', '1', raw);
+    await this.backend.put('identity_state', '1', {
+      id: 1,
+      encrypted_blob: blob,
+      updated_at: this.now(),
+    });
   }
 
   // --- contacts -------------------------------------------------------------------------

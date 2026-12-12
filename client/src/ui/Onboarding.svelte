@@ -26,6 +26,30 @@
     'w-full rounded-md border border-outline bg-surface px-md py-sm font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:border-on-surface-muted focus:outline-none';
   const labelClass = 'font-label text-label-md text-on-surface';
 
+  // Link-an-existing-account mode (Prompt 09): paste the sealed transfer
+  // from your other device instead of creating a fresh identity.
+  let linkMode = $state(false);
+  let transferText = $state('');
+  let linkInvite = $state('');
+  let linkBusy = $state(false);
+  let linkError = $state<string | null>(null);
+
+  async function submitLink(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    linkBusy = true;
+    linkError = null;
+    try {
+      await store.completeOnboardingWithLink({
+        transferText: transferText.trim(),
+        ...(linkInvite.trim().length > 0 ? { inviteTokenHex: linkInvite } : {}),
+      });
+    } catch (e) {
+      linkError = e instanceof Error ? e.message : 'Could not link this device. Check the transfer code and try again.';
+    } finally {
+      linkBusy = false;
+    }
+  }
+
   async function submit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     busy = true;
@@ -120,6 +144,69 @@
         <span>{busy ? 'Connecting…' : 'Create identity & connect'}</span>
       </button>
     </form>
+
+    <div class="flex flex-col gap-md border-t border-outline pt-md">
+      {#if !linkMode}
+        <button
+          type="button"
+          onclick={() => (linkMode = true)}
+          class="inline-flex min-h-[40px] w-full items-center justify-center gap-xs rounded-full border border-outline bg-surface-card px-md font-label text-label-md text-on-surface active:scale-[0.98]"
+        >
+          <Icon name="laptop" size={16} />
+          <span>Link an existing device instead</span>
+        </button>
+      {:else}
+        <form class="flex flex-col gap-md" onsubmit={submitLink}>
+          <div class="flex flex-col gap-xs">
+            <span class={labelClass}>Link transfer from your other device</span>
+            <textarea
+              class="{inputClass} font-mono text-mono-sm break-all"
+              rows="4"
+              placeholder="Paste the sealed link transfer (nullwire://link-transfer/v1/…)"
+              bind:value={transferText}
+              required
+            ></textarea>
+            <span class="font-body text-body-sm text-on-surface-muted">
+              Contacts, groups and recent text history arrive sealed to this device. Relay
+              address is carried over from your other device; add an invite token only if this
+              device key is not admitted by the relay yet.
+            </span>
+          </div>
+          <div class="flex flex-col gap-xs">
+            <label class={labelClass} for="onboarding-link-invite">Admin invite token (optional)</label>
+            <input
+              id="onboarding-link-invite"
+              class="{inputClass} font-mono tabular-nums"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="64 hex characters, only if needed"
+              bind:value={linkInvite}
+            />
+          </div>
+          {#if linkError !== null}
+            <p role="alert" class="rounded-md border border-outline bg-surface p-md font-body text-body-sm text-danger">
+              {linkError}
+            </p>
+          {/if}
+          <button
+            type="submit"
+            disabled={linkBusy || transferText.trim().length === 0}
+            class="inline-flex min-h-[44px] w-full items-center justify-center gap-sm rounded-full bg-primary font-label text-label-md text-on-primary transition-opacity duration-state-change ease-state-change hover:opacity-95 active:scale-[0.98] disabled:opacity-50"
+          >
+            <Icon name="laptop" size={16} />
+            <span>{linkBusy ? 'Linking…' : 'Link & connect'}</span>
+          </button>
+          <button
+            type="button"
+            onclick={() => (linkMode = false)}
+            class="font-label text-label-md text-on-surface-muted active:scale-95"
+          >
+            Create a fresh identity instead
+          </button>
+        </form>
+      {/if}
+    </div>
 
     <p class="text-center font-mono text-mono-sm text-on-surface-muted">
       KEYS GENERATED ON-DEVICE • ZERO SERVER STORAGE

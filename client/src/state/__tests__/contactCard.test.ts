@@ -61,6 +61,39 @@ describe('contact card encode/parse', () => {
     )).toThrowError('Ed25519');
   });
 
+  it('round-trips a v2 multi-device card (Prompt 09)', () => {
+    const cert = (deviceIdHex: string, label: string) => ({
+      version: 1 as const,
+      userIdHex: '99'.repeat(16),
+      deviceIdHex,
+      deviceEd25519PublicKeyHex: 'cd'.repeat(32),
+      deviceX25519PublicKeyHex: 'ef'.repeat(32),
+      label,
+      issuedAtMs: 1000,
+      expiresAtMs: 2000,
+      signatureHex: 'ab'.repeat(64),
+    });
+    const v2: ContactCard = {
+      version: 2,
+      userId: '99'.repeat(16),
+      userEd25519PublicKeyHex: '11'.repeat(32),
+      deviceIdHex: 'ab'.repeat(16),
+      ed25519PublicKeyHex: 'cd'.repeat(32),
+      x25519PublicKeyHex: 'ef'.repeat(32),
+      devices: [cert('ab'.repeat(16), 'Phone'), cert('ac'.repeat(16), 'Laptop')],
+      displayName: 'Multi Alice',
+    };
+    const link = encodeContactCard(v2);
+    expect(link.startsWith('nullwire://contact/v2/')).toBe(true);
+    const parsed = parseContactCard(link);
+    expect(parsed.version).toBe(2);
+    expect(parsed.userId).toBe('99'.repeat(16));
+    expect(parsed.userEd25519PublicKeyHex).toBe('11'.repeat(32));
+    expect(parsed.devices).toHaveLength(2);
+    expect(parsed.devices?.[1]?.label).toBe('Laptop');
+    expect(parsed.displayName).toBe('Multi Alice');
+  });
+
   it('shortDeviceId renders the dev_ badge form', () => {
     expect(shortDeviceId(card.deviceIdHex)).toBe('dev_abab…abab');
   });

@@ -2,7 +2,7 @@
   import { tick } from 'svelte';
 
   import type { ChatStore, UiMessage } from '../state/chatStore.svelte';
-  import { formatBubbleTime, initialsOf } from './format';
+  import { formatBubbleTime, initialsOf, memberColorClass } from './format';
   import FileTransferCard from './FileTransferCard.svelte';
   import Icon from './icons/Icon.svelte';
   import MediaImage from './MediaImage.svelte';
@@ -25,6 +25,30 @@
   let lastBottomId: string | null = null;
 
   const active = $derived(store.activeConversation);
+
+  const groupSubtitle = $derived(
+    active?.kind === 'group'
+      ? `${active.memberCount ?? 0} members • ${active.deviceCount ?? 0} linked devices • Client Fan-Out E2EE`
+      : null,
+  );
+
+  /** Colored sender attribution for group messages from other members. */
+  function senderAttribution(msg: UiMessage): { name: string; colorClass: string } | null {
+    if (active?.kind !== 'group' || msg.mine) return null;
+    const meta = store.activeGroup;
+    if (meta === null) return null;
+    let senderUser = msg.senderUserIdHex?.toLowerCase();
+    if (senderUser === undefined) {
+      senderUser = store.deviceDirectory?.users.find((u) =>
+        u.devices.some((d) => d.deviceIdHex.toLowerCase() === msg.senderDeviceIdHex.toLowerCase()),
+      )?.userIdHex.toLowerCase();
+    }
+    if (senderUser === undefined) return null;
+    const idx = meta.members.findIndex((m) => m.userIdHex.toLowerCase() === senderUser);
+    if (idx < 0) return null;
+    const member = meta.members[idx] as (typeof meta.members)[number];
+    return { name: member.displayName, colorClass: memberColorClass(idx) };
+  }
 
   // Stick to the bottom on conversation change / new tail message while
   // the user is near the bottom (or sent the message themselves).
@@ -129,31 +153,39 @@
         </span>
         <div class="flex min-w-0 flex-col">
           <span class="truncate font-title text-title-md leading-tight text-on-surface">{active?.title ?? '—'}</span>
-          <span class="flex items-center gap-xs">
-            <Icon name="shield-check" size={13} filled class="shrink-0 text-primary" />
+          {#if groupSubtitle !== null}
             <span class="font-mono text-mono-sm whitespace-nowrap text-on-surface-muted tabular-nums">
-              {active?.verified ? 'E2EE VERIFIED' : 'E2EE'} • {store.isConnected ? 'RELAY CONNECTED' : 'QUEUED OFFLINE'}
+              {groupSubtitle}
             </span>
-          </span>
+          {:else}
+            <span class="flex items-center gap-xs">
+              <Icon name="shield-check" size={13} filled class="shrink-0 text-primary" />
+              <span class="font-mono text-mono-sm whitespace-nowrap text-on-surface-muted tabular-nums">
+                {active?.verified ? 'E2EE VERIFIED' : 'E2EE'} • {store.isConnected ? 'RELAY CONNECTED' : 'QUEUED OFFLINE'}
+              </span>
+            </span>
+          {/if}
         </div>
       </div>
       <div class="flex shrink-0 items-center">
-        <button
-          type="button"
-          aria-label="Start encrypted voice call"
-          onclick={() => void store.startVoiceCall()}
-          class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
-        >
-          <Icon name="phone" size={18} />
-        </button>
-        <button
-          type="button"
-          aria-label="Start encrypted video call"
-          onclick={() => void store.startVideoCall()}
-          class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
-        >
-          <Icon name="video" size={19} />
-        </button>
+        {#if active?.kind !== 'group'}
+          <button
+            type="button"
+            aria-label="Start encrypted voice call"
+            onclick={() => void store.startVoiceCall()}
+            class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
+          >
+            <Icon name="phone" size={18} />
+          </button>
+          <button
+            type="button"
+            aria-label="Start encrypted video call"
+            onclick={() => void store.startVideoCall()}
+            class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
+          >
+            <Icon name="video" size={19} />
+          </button>
+        {/if}
         <button
           type="button"
           aria-label="Conversation info and safety numbers"
@@ -195,6 +227,7 @@
     {:else}
       {#each store.messages as msg (msg.id)}
         {@const status = statusIcon(msg)}
+        {@const attribution = senderAttribution(msg)}
         <div class="flex {msg.mine ? 'justify-end' : 'justify-start'} [content-visibility:auto]">
           {#if msg.kind === 'image'}
             <div
@@ -202,6 +235,9 @@
                 ? 'rounded-tr-sm border border-outline-outgoing bg-bubble-outgoing'
                 : 'rounded-tl-sm border border-outline bg-bubble-incoming'}"
             >
+              {#if attribution !== null}
+                <span class="px-xs font-label text-label-md {attribution.colorClass}">{attribution.name}</span>
+              {/if}
               <MediaImage {store} {msg} />
               {#if msg.mine}
                 <div class="flex items-center justify-end gap-xs px-xs pb-xs">
@@ -216,6 +252,9 @@
                 ? 'rounded-tr-sm border border-outline-outgoing bg-bubble-outgoing'
                 : 'rounded-tl-sm border border-outline bg-bubble-incoming'}"
             >
+              {#if attribution !== null}
+                <span class="font-label text-label-md {attribution.colorClass}">{attribution.name}</span>
+              {/if}
               <VoiceNotePlayer {store} {msg} />
               {#if msg.mine}
                 <div class="flex items-center justify-end gap-xs">
@@ -237,6 +276,9 @@
                 ? 'rounded-md rounded-tr-sm border border-outline-outgoing bg-bubble-outgoing'
                 : 'rounded-md rounded-tl-sm border border-outline bg-bubble-incoming'}"
             >
+              {#if attribution !== null}
+                <span class="font-label text-label-md {attribution.colorClass}">{attribution.name}</span>
+              {/if}
               <p class="font-body text-body-md break-words whitespace-pre-wrap text-on-surface">{msg.text}</p>
               <div class="flex items-center justify-end gap-xs">
                 <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">{formatBubbleTime(msg.createdAt)}</span>

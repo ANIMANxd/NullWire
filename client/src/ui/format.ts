@@ -68,6 +68,17 @@ export function formatDurationMs(ms: number): string {
   return `${m}:${s}`;
 }
 
+/**
+ * Group member attribution colors (Prompt 09; mirrors the deterministic
+ * palette in crypto/group.ts — sky → warning → primary by member index).
+ */
+export const MEMBER_COLOR_CLASSES = ['text-member-sky', 'text-warning', 'text-primary'] as const;
+
+export function memberColorClass(memberIndex: number): string {
+  const len = MEMBER_COLOR_CLASSES.length;
+  return MEMBER_COLOR_CLASSES[((memberIndex % len) + len) % len] as string;
+}
+
 /** Extract display text from a decrypted message payload (Prompt 04 rows). */
 export function payloadText(payload: unknown): string {
   if (typeof payload === 'string') return payload;

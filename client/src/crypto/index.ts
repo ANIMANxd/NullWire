@@ -10,6 +10,9 @@
 
 export * from './aead';
 export * from './bytes';
+export * from './deviceLink';
+export * from './group';
+export * from './groupPlan';
 export * from './identity';
 export * from './kdf';
 export * from './mediaCrypto';

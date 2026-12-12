@@ -18,19 +18,36 @@ import { payloadText } from '../ui/format';
 import { MessagingService, SMALL_MEDIA_MAX_BYTES, type SendMediaResult } from './messaging';
 import { encodeContactCard, parseContactCard, type ContactCard } from './contactCard';
 import { INVITE_TOKEN_RE, WsClient, normalizeWsUrl, type ConnectionState, type WsSocketLike } from '../transport/wsClient';
+import {
+  currentPushSubscriptionPayload,
+  disablePushNotifications,
+  enablePushNotifications,
+  getPushUiState,
+  type PushUiState,
+} from '../transport/pushSubscription';
 import { createVaultWorker, type VaultClient } from '../workers/vaultClient';
 import { createMediaWorker, type MediaImageProcessor } from '../workers/mediaClient';
 import { RtcFileTransferManager, SIGNAL_ROUTE_CALL, type PeerConnectionLike, type TransferSnapshot, type TransferState } from '../rtc/fileTransfer';
 import { CallManager, type AudioOutputDevice, type CallPeerConnectionLike, type CallSnapshot } from '../rtc/callManager';
-import type { PublicIdentityBundle } from '../workers/vaultService';
+import type {
+  DeviceDirectoryView,
+  OwnDeviceInfo,
+  PublicIdentityBundle,
+  SignedGroupMetadata,
+} from '../workers/vaultService';
 import type { ContactRecord, ConversationRecord, MessageRecord } from '../storage/db';
 
 export type AppPhase = 'loading' | 'onboarding' | 'ready' | 'error';
 export type Theme = 'dark' | 'light';
+export type { PushUiState };
 
 export interface UiConversation {
   id: string;
+  /** Direct: primary peer device id. Group: the group id. */
   peerDeviceIdHex: string;
+  kind: 'direct' | 'group';
+  /** Direct: resolved peer UserID (legacy single-device users: == primary device). Group: null. */
+  userIdHex: string | null;
   title: string;
   verified: boolean;
   safetyNumber: string | null;
@@ -38,12 +55,23 @@ export interface UiConversation {
   unreadCount: number;
   updatedAt: number;
   lastMessageAt: number | null;
+  memberCount?: number;
+  deviceCount?: number;
+}
+
+export interface GroupableUser {
+  userIdHex: string;
+  displayName: string;
+  primaryDeviceHex: string;
+  deviceCount: number;
 }
 
 export interface UiMessage {
   id: string;
   conversationId: string;
   senderDeviceIdHex: string;
+  senderUserIdHex?: string;
+  groupIdHex?: string;
   mine: boolean;
   text: string;
   kind: string;
@@ -92,18 +120,31 @@ function payloadRecord(payload: unknown): Record<string, unknown> {
   return typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {};
 }
 
-function toUiMessage(record: MessageRecord, ownDeviceIdHex: string | null): UiMessage {
+interface OwnMessageContext {
+  ownDeviceIdHex: string | null;
+  ownUserIdHex: string | null;
+  ownDeviceIds: ReadonlySet<string>;
+}
+
+function toUiMessage(record: MessageRecord, own: OwnMessageContext): UiMessage {
   const p = payloadRecord(record.payload);
   const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
   const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
   const peaks = Array.isArray(p['peaks'])
     ? (p['peaks'] as unknown[]).filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
     : undefined;
+  const senderUserIdHex = str(p['senderUserIdHex']);
+  const mine =
+    (own.ownUserIdHex !== null && senderUserIdHex !== undefined && senderUserIdHex.toLowerCase() === own.ownUserIdHex.toLowerCase()) ||
+    own.ownDeviceIds.has(record.senderDeviceId.toLowerCase()) ||
+    (own.ownDeviceIdHex !== null && record.senderDeviceId === own.ownDeviceIdHex);
   return {
     id: record.id,
     conversationId: record.conversationId,
     senderDeviceIdHex: record.senderDeviceId,
-    mine: ownDeviceIdHex !== null && record.senderDeviceId === ownDeviceIdHex,
+    ...(senderUserIdHex !== undefined ? { senderUserIdHex } : {}),
+    ...(str(p['groupIdHex']) !== undefined ? { groupIdHex: str(p['groupIdHex']) } : {}),
+    mine,
     text: payloadText(record.payload),
     kind: record.kind,
     createdAt: record.createdAt,
@@ -159,6 +200,18 @@ export class ChatStore {
   connection = $state<ConnectionState>('idle');
   rttMs = $state<number | null>(null);
 
+  /** Web Push wake state for the Settings toggle (Prompt 08). */
+  pushState = $state<PushUiState>('off');
+  pushBusy = $state(false);
+  pushMessage = $state<string | null>(null);
+
+  /** Multi-device / group state (Prompt 09). */
+  ownUserIdHex = $state<string | null>(null);
+  ownDevices = $state<OwnDeviceInfo[]>([]);
+  deviceDirectory = $state<DeviceDirectoryView | null>(null);
+  groups = $state<SignedGroupMetadata[]>([]);
+  private announcedThisSession = false;
+
   /** Safety number (60 digits) for the active peer, when known. */
   activeSafetyDigits = $state<string | null>(null);
 
@@ -189,6 +242,68 @@ export class ChatStore {
     return this.conversations.find((c) => c.id === this.activeConversationId) ?? null;
   }
 
+  get activeGroup(): SignedGroupMetadata | null {
+    if (this.activeConversationId === null) return null;
+    const id = this.activeConversationId.toLowerCase();
+    return this.groups.find((g) => g.groupIdHex.toLowerCase() === id) ?? null;
+  }
+
+  /** Users that can be invited to a group (contacts resolved to UserIDs). */
+  get groupableUsers(): GroupableUser[] {
+    const users = new Map<string, GroupableUser>();
+    const dir = this.deviceDirectory;
+    const userForDevice = (deviceHex: string): string =>
+      dir?.users.find((u) => u.devices.some((d) => d.deviceIdHex.toLowerCase() === deviceHex.toLowerCase()))?.userIdHex.toLowerCase() ??
+      deviceHex.toLowerCase();
+    for (const contact of this.contacts) {
+      const userIdHex = userForDevice(contact.peerUserId);
+      if (this.ownUserIdHex !== null && userIdHex === this.ownUserIdHex.toLowerCase()) continue;
+      const entry = dir?.users.find((u) => u.userIdHex.toLowerCase() === userIdHex);
+      const existing = users.get(userIdHex);
+      if (existing === undefined) {
+        users.set(userIdHex, {
+          userIdHex,
+          displayName: contact.displayName,
+          primaryDeviceHex: contact.peerUserId,
+          deviceCount: entry?.devices.filter((d) => !d.revoked).length ?? 1,
+        });
+      }
+    }
+    return [...users.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
+  }
+
+  private messageOwnContext(): OwnMessageContext {
+    return {
+      ownDeviceIdHex: this.own?.deviceIdHex ?? null,
+      ownUserIdHex: this.ownUserIdHex,
+      ownDeviceIds: new Set(this.ownDevices.map((d) => d.deviceIdHex.toLowerCase())),
+    };
+  }
+
+  displayNameForUser(userIdHex: string): string {
+    const lower = userIdHex.toLowerCase();
+    const dir = this.deviceDirectory;
+    const contact = this.contacts.find((c) => {
+      const resolved =
+        dir?.users.find((u) => u.devices.some((d) => d.deviceIdHex.toLowerCase() === c.peerUserId.toLowerCase()))?.userIdHex.toLowerCase() ??
+        c.peerUserId.toLowerCase();
+      return resolved === lower;
+    });
+    if (contact !== undefined) return contact.displayName;
+    for (const group of this.groups) {
+      const member = group.members.find((m) => m.userIdHex.toLowerCase() === lower);
+      if (member !== undefined) return member.displayName;
+    }
+    return `dev_${lower.slice(0, 4)}…${lower.slice(-4)}`;
+  }
+
+  /** Device count for a user from the directory (fallback 1 for legacy). */
+  deviceCountForUser(userIdHex: string): number {
+    const entry = this.deviceDirectory?.users.find((u) => u.userIdHex.toLowerCase() === userIdHex.toLowerCase());
+    if (entry === undefined) return 1;
+    return Math.max(1, entry.devices.filter((d) => !d.revoked).length);
+  }
+
   get isConnected(): boolean {
     return this.connection === 'connected';
   }
@@ -215,6 +330,14 @@ export class ChatStore {
         isNewIdentity = true;
       }
       this.own = own;
+      // Prompt 09: lazily establish the UserIdentity (self-certifies this
+      // device; linked secondaries already carry one from install).
+      try {
+        const user = await this.vault.ensureUserIdentity();
+        this.ownUserIdHex = user.userIdHex;
+      } catch {
+        this.ownUserIdHex = null;
+      }
       const savedUrl = await this.vault.getSyncWatermark('serverUrl').catch(() => null);
       this.serverUrl = savedUrl ?? '';
       const savedTheme = await this.vault.getSyncWatermark('theme').catch(() => null);
@@ -229,10 +352,20 @@ export class ChatStore {
         vault: this.vault,
         socketFactory: this.options.socketFactory,
         listenWakeEvents: this.options.listenWakeEvents ?? true,
+        // Re-register the current push subscription on every AUTH_OK
+        // (RAM-only server-side; never prompts for permission).
+        getPushSubscription: () => currentPushSubscriptionPayload(),
       });
       this.wireTransport();
       this.messaging = new MessagingService(this.vault, this.transport);
       await this.messaging.init();
+      this.messaging.activeConversationChecker = (id) => id === this.activeConversationId;
+      this.messaging.onPersisted = ({ messageIdHex, conversationIdHex }) => {
+        if (conversationIdHex === this.activeConversationId &&
+          !this.messages.some((m) => m.id === messageIdHex)) {
+          void this.appendPersistedMessage(messageIdHex);
+        }
+      };
       this.fileTransfers = new RtcFileTransferManager({
         vault: this.vault,
         transport: this.transport,
@@ -293,6 +426,10 @@ export class ChatStore {
       });
 
       await this.refreshConversations();
+      await this.refreshDeviceState();
+      // Fire-and-forget: push detection must never delay first paint
+      // (in dev there is no SW and detection simply times out to null).
+      void this.refreshPushState();
 
       if (!isNewIdentity && this.serverUrl.length > 0 && this.displayName.length > 0) {
         this.phase = 'ready';
@@ -313,6 +450,16 @@ export class ChatStore {
       if (state === 'connected') {
         // Both-peers-online heuristic: retry any waiting large-file offers.
         this.fileTransfers?.notifyTransportConnected();
+        // Prompt 09: propagate own device directory (certs/revocations)
+        // to contacts once per session — this is how a newly linked
+        // device becomes known to friends without a card re-share.
+        if (!this.announcedThisSession) {
+          this.announcedThisSession = true;
+          void this.announceOwnDevices();
+        }
+      }
+      if (state === 'closed' || state === 'idle') {
+        this.announcedThisSession = false;
       }
     };
     transport.onRtt = (ms) => {
@@ -340,10 +487,11 @@ export class ChatStore {
     };
     transport.onDeliver = async (event) => {
       const senderHex = bytesToHex(event.senderDeviceId);
-      const isActive = senderHex === this.activeConversationId;
+      // Unread/active resolution happens inside messaging via the
+      // activeConversationChecker (group/self-sync aware).
       const result = await (this.messaging as MessagingService).handleDeliver({
         ...event,
-        isActiveConversation: isActive,
+        isActiveConversation: false,
       });
       if (result === 'delivered') {
         await this.afterIncomingPersisted(bytesToHex(event.msgId), senderHex);
@@ -353,8 +501,8 @@ export class ChatStore {
       return result;
     };
     transport.onMessageAck = async (ackedMsgId, status) => {
-      await (this.messaging as MessagingService).handleAck(ackedMsgId, status);
-      this.applyAckLocal(bytesToHex(ackedMsgId), status === 'DELIVERED' ? 'delivered' : 'failed');
+      const mid = await (this.messaging as MessagingService).handleAck(ackedMsgId, status);
+      this.applyAckLocal(mid ?? bytesToHex(ackedMsgId), status === 'DELIVERED' ? 'delivered' : 'failed');
     };
   }
 
@@ -364,15 +512,24 @@ export class ChatStore {
     }
   }
 
+  private async appendPersistedMessage(messageIdHex: string): Promise<void> {
+    if (this.vault === null) return;
+    const record = await this.vault.getMessage(messageIdHex).catch(() => null);
+    if (record !== null && record.conversationId === this.activeConversationId &&
+      !this.messages.some((m) => m.id === record.id)) {
+      this.messages = [...this.messages, toUiMessage(record, this.messageOwnContext())];
+    }
+  }
+
   private async afterIncomingPersisted(idHex: string, senderHex: string): Promise<void> {
     if (this.vault === null) return;
-    if (senderHex === this.activeConversationId && !this.messages.some((m) => m.id === idHex)) {
-      const record = await this.vault.getMessage(idHex).catch(() => null);
-      if (record !== null) {
-        this.messages = [...this.messages, toUiMessage(record, this.own?.deviceIdHex ?? null)];
-      }
-    }
+    // Frame-id path (legacy/P2P): the persisted row may live under the
+    // logical mid instead — onPersisted (wired in boot) covers that;
+    // this covers frame-id==row-id deliveries and always refreshes.
+    await this.appendPersistedMessage(idHex);
+    void senderHex;
     await this.refreshConversations();
+    await this.refreshDeviceState();
   }
 
   /** First-run completion: name + relay URL + invite → identity already in worker. */
@@ -424,16 +581,189 @@ export class ChatStore {
     void this.vault?.setSyncWatermark('theme', theme).catch(() => undefined);
   }
 
-  /** Own shareable contact card (QR / copyable link payload). */
+  /** Re-read the browser push state for Settings. Never prompts. */
+  async refreshPushState(): Promise<void> {
+    try {
+      this.pushState = await getPushUiState();
+    } catch {
+      this.pushState = 'unsupported';
+    }
+  }
+
+  /**
+   * Enable notifications from the Settings toggle. This MUST stay on the
+   * click-handler call stack: `enablePushNotifications` is invoked
+   * synchronously here so `Notification.requestPermission()` runs inside
+   * the user gesture (required on iOS 16.4+ Home Screen PWAs).
+   */
+  async enablePushNotifications(): Promise<void> {
+    if (this.pushBusy) return;
+    this.pushBusy = true;
+    this.pushMessage = null;
+    try {
+      await enablePushNotifications();
+      this.pushState = 'on';
+      // Register with the relay right away when connected; when offline
+      // the transport re-registers on the next AUTH_OK instead.
+      void this.transport?.registerCurrentPushSubscription();
+    } catch (e) {
+      this.pushMessage = e instanceof Error ? e.message : 'Could not enable notifications.';
+      // Refresh the toggle state; pushMessage above is preserved (it
+      // carries the actionable error, e.g. the iOS Home Screen hint).
+      await this.refreshPushState();
+    } finally {
+      this.pushBusy = false;
+    }
+  }
+
+  /** Disable notifications (browser unsubscribe) from the toggle. */
+  async disablePushNotifications(): Promise<void> {
+    if (this.pushBusy) return;
+    this.pushBusy = true;
+    this.pushMessage = null;
+    try {
+      await disablePushNotifications();
+      await this.refreshPushState();
+    } catch {
+      this.pushMessage = 'Could not disable notifications.';
+    } finally {
+      this.pushBusy = false;
+    }
+  }
+
+  // --- groups + device linking (Prompt 09) -------------------------------------
+
+  /** Announce own certified devices to all contacts (best-effort). */
+  async announceOwnDevices(): Promise<void> {
+    if (this.messaging === null) return;
+    const primaries = this.contacts.map((c) => c.peerUserId);
+    if (primaries.length === 0) return;
+    await this.messaging.announceOwnDevicesToContacts(primaries).catch(() => 0);
+  }
+
+  async createGroup(name: string, memberUserIds: string[]): Promise<string> {
+    if (this.messaging === null || this.vault === null) throw new Error('vault not ready');
+    const members = memberUserIds.map((userIdHex) => ({
+      userIdHex,
+      displayName: this.displayNameForUser(userIdHex),
+    }));
+    const meta = await this.messaging.createGroup({ name, members });
+    await this.refreshConversations();
+    await this.refreshDeviceState();
+    return meta.groupIdHex;
+  }
+
+  async removeGroupMember(groupIdHex: string, userIdHex: string): Promise<void> {
+    if (this.messaging === null) throw new Error('vault not ready');
+    await this.messaging.updateGroupMembership({ groupIdHex, action: 'remove', userIdHex });
+    await this.refreshConversations();
+    await this.refreshDeviceState();
+  }
+
+  /** New-device side: mint a link request (QR/paste) for this device. */
+  async createLinkRequest(label?: string): Promise<string> {
+    if (this.vault === null) throw new Error('vault not ready');
+    const { requestText } = await this.vault.createLinkRequest(label);
+    return requestText;
+  }
+
+  /** Existing-device side: issue a certificate + sealed transfer for a request. */
+  async createLinkTransfer(requestText: string): Promise<string> {
+    if (this.vault === null) throw new Error('vault not ready');
+    const { transferText } = await this.vault.createLinkTransfer({ requestText });
+    await this.refreshDeviceState();
+    await this.announceOwnDevices();
+    return transferText;
+  }
+
+  /** New-device side: install a sealed link transfer (identity + data). */
+  async installLinkTransfer(transferText: string): Promise<{
+    userIdHex: string;
+    contactsImported: number;
+    conversationsImported: number;
+    messagesImported: number;
+    groupsImported: number;
+  }> {
+    if (this.vault === null) throw new Error('vault not ready');
+    const result = await this.vault.installLinkTransfer(transferText);
+    await this.refreshDeviceState();
+    await this.refreshConversations();
+    const self = this.own !== null
+      ? await this.vault.getContact(this.own.deviceIdHex).catch(() => null)
+      : null;
+    if (self !== null) this.displayName = self.displayName;
+    await this.announceOwnDevices();
+    return result;
+  }
+
+  /** Onboarding alternate path: link an existing account instead of a fresh identity. */
+  async completeOnboardingWithLink(input: {
+    transferText: string;
+    serverUrl?: string;
+    inviteTokenHex?: string;
+  }): Promise<void> {
+    if (this.vault === null || this.transport === null) throw new Error('vault not ready');
+    await this.installLinkTransfer(input.transferText);
+    const savedUrl = await this.vault.getSyncWatermark('serverUrl').catch(() => null);
+    const urlInput = input.serverUrl?.trim() ? input.serverUrl : (savedUrl ?? '');
+    if (urlInput.length === 0) {
+      throw new Error('relay server URL is required to finish linking on this device');
+    }
+    const url = normalizeWsUrl(urlInput);
+    const invite = input.inviteTokenHex?.trim() ?? '';
+    if (invite.length > 0 && !INVITE_TOKEN_RE.test(invite)) {
+      throw new Error('admin invite token must be 64 hex characters');
+    }
+    await this.vault.setSyncWatermark('serverUrl', url);
+    this.serverUrl = url;
+    this.transport.setUrl(url);
+    if (invite.length > 0) this.transport.setInviteToken(invite);
+    this.errorMessage = null;
+    this.phase = 'ready';
+    this.transport.connect();
+    await this.refreshConversations();
+  }
+
+  /** Revoke one of my other devices (signed revocation, then announce). */
+  async revokeOwnDevice(deviceIdHex: string): Promise<void> {
+    if (this.vault === null) throw new Error('vault not ready');
+    await this.vault.revokeDevice(deviceIdHex, 'revoked by owner');
+    await this.refreshDeviceState();
+    await this.announceOwnDevices();
+  }
+
+  /** Own shareable contact card (v2 multi-device when a UserIdentity exists). */
   ownContactCard(): string {
     if (this.own === null) return '';
+    const ownDeviceHex = this.own.deviceIdHex;
+    const baseName = this.displayName.length > 0 ? { displayName: this.displayName } : {};
+    const ownEntry = this.ownUserIdHex !== null
+      ? this.deviceDirectory?.users.find((u) => u.userIdHex.toLowerCase() === this.ownUserIdHex?.toLowerCase())
+      : undefined;
+    const certs = this.ownDevices
+      .filter((d) => !d.revoked && d.certificate !== null)
+      .map((d) => d.certificate as NonNullable<OwnDeviceInfo['certificate']>);
+    if (this.ownUserIdHex !== null && ownEntry !== undefined && certs.length > 0 &&
+      certs.some((c) => c.deviceIdHex.toLowerCase() === ownDeviceHex.toLowerCase())) {
+      const card: ContactCard = {
+        version: 2,
+        userId: this.ownUserIdHex,
+        userEd25519PublicKeyHex: ownEntry.userEd25519PublicKeyHex,
+        deviceIdHex: this.own.deviceIdHex,
+        ed25519PublicKeyHex: this.own.ed25519PublicKeyHex,
+        x25519PublicKeyHex: this.own.x25519PublicKeyHex,
+        devices: certs,
+        ...baseName,
+      };
+      return encodeContactCard(card);
+    }
     const card: ContactCard = {
       version: 1,
       userId: this.own.deviceIdHex,
       deviceIdHex: this.own.deviceIdHex,
       ed25519PublicKeyHex: this.own.ed25519PublicKeyHex,
       x25519PublicKeyHex: this.own.x25519PublicKeyHex,
-      ...(this.displayName.length > 0 ? { displayName: this.displayName } : {}),
+      ...baseName,
     };
     return encodeContactCard(card);
   }
@@ -441,22 +771,58 @@ export class ChatStore {
   async refreshConversations(): Promise<void> {
     if (this.vault === null) return;
     const ownHex = this.own?.deviceIdHex ?? null;
-    const [convRecords, contactRecords] = await Promise.all([
+    const [convRecords, contactRecords, groupMetas, directory] = await Promise.all([
       this.vault.listConversations().catch(() => [] as ConversationRecord[]),
       this.vault.listContacts().catch(() => [] as ContactRecord[]),
+      this.vault.listGroups().catch(() => [] as SignedGroupMetadata[]),
+      this.vault.getDeviceDirectory().catch(() => null),
     ]);
+    this.groups = groupMetas;
+    if (directory !== null) this.deviceDirectory = directory;
     const contacts = contactRecords.filter((c) => c.peerUserId !== ownHex);
     this.contacts = contacts;
     const contactById = new Map(contacts.map((c) => [c.peerUserId, c]));
+    const groupById = new Map(groupMetas.map((g) => [g.groupIdHex.toLowerCase(), g]));
+    const userForDevice = (deviceHex: string): string =>
+      directory?.users.find((u) => u.devices.some((d) => d.deviceIdHex.toLowerCase() === deviceHex.toLowerCase()))?.userIdHex.toLowerCase() ??
+      deviceHex.toLowerCase();
     const rows: UiConversation[] = [];
     const seen = new Set<string>();
+    const seenUsers = new Set<string>();
     for (const conv of convRecords) {
       if (conv.id === ownHex) continue;
       seen.add(conv.id);
+      const meta = groupById.get(conv.id.toLowerCase());
+      if (conv.kind === 'group' || meta !== undefined) {
+        const memberCount = meta?.members.length ?? 0;
+        const deviceCount = meta !== undefined
+          ? meta.members.reduce((n, m) => n + this.deviceCountForUser(m.userIdHex), 0)
+          : memberCount;
+        rows.push({
+          id: conv.id,
+          peerDeviceIdHex: conv.id,
+          kind: 'group',
+          userIdHex: null,
+          title: meta?.name ?? conv.title ?? 'Group',
+          verified: meta !== undefined,
+          safetyNumber: null,
+          lastMessagePreview: conv.lastMessagePreview,
+          unreadCount: conv.unreadCount,
+          updatedAt: conv.updatedAt,
+          lastMessageAt: conv.lastMessageAt,
+          memberCount,
+          deviceCount,
+        });
+        continue;
+      }
       const contact = contactById.get(conv.id);
+      const userIdHex = userForDevice(conv.id);
+      seenUsers.add(userIdHex);
       rows.push({
         id: conv.id,
         peerDeviceIdHex: conv.id,
+        kind: 'direct',
+        userIdHex,
         title: contact?.displayName ?? conv.title ?? conv.id,
         verified: contact?.verified ?? false,
         safetyNumber: contact?.safetyNumber ?? null,
@@ -464,13 +830,19 @@ export class ChatStore {
         unreadCount: conv.unreadCount,
         updatedAt: conv.updatedAt,
         lastMessageAt: conv.lastMessageAt,
+        deviceCount: this.deviceCountForUser(userIdHex),
       });
     }
     for (const contact of contacts) {
       if (seen.has(contact.peerUserId)) continue;
+      const userIdHex = userForDevice(contact.peerUserId);
+      if (seenUsers.has(userIdHex)) continue;
+      seenUsers.add(userIdHex);
       rows.push({
         id: contact.peerUserId,
         peerDeviceIdHex: contact.peerUserId,
+        kind: 'direct',
+        userIdHex,
         title: contact.displayName,
         verified: contact.verified,
         safetyNumber: contact.safetyNumber,
@@ -478,10 +850,25 @@ export class ChatStore {
         unreadCount: 0,
         updatedAt: contact.updatedAt,
         lastMessageAt: null,
+        deviceCount: this.deviceCountForUser(userIdHex),
       });
     }
     rows.sort((a, b) => b.updatedAt - a.updatedAt);
     this.conversations = rows;
+  }
+
+  /** Refresh own-user/device/group state (Settings + inspector read these). */
+  async refreshDeviceState(): Promise<void> {
+    if (this.vault === null) return;
+    try {
+      const user = await this.vault.getUserIdentityPublic();
+      this.ownUserIdHex = user?.userIdHex ?? this.ownUserIdHex;
+      this.ownDevices = await this.vault.listOwnDevices();
+      this.deviceDirectory = await this.vault.getDeviceDirectory();
+      this.groups = await this.vault.listGroups();
+    } catch {
+      // Keep last known state; settings surfaces its own error text.
+    }
   }
 
   async selectConversation(conversationId: string): Promise<void> {
@@ -490,14 +877,18 @@ export class ChatStore {
     this.chatOpenMobile = true;
     this.messages = [];
     this.hasMoreOlder = false;
-    // Clear unread (persisted + local via refresh below).
-    await this.vault.upsertConversation({ id: conversationId, kind: 'direct', unreadCount: 0 }).catch(() => undefined);
+    // Clear unread (persisted + local via refresh below), preserving kind.
+    const kind = this.conversations.find((c) => c.id === conversationId)?.kind ?? 'direct';
+    await this.vault.upsertConversation({ id: conversationId, kind, unreadCount: 0 }).catch(() => undefined);
     const page = await this.vault.getMessagesPage(conversationId, null, PAGE_SIZE).catch(() => [] as MessageRecord[]);
-    const ownHex = this.own?.deviceIdHex ?? null;
-    this.messages = page.map((r) => toUiMessage(r, ownHex)).reverse();
+    this.messages = page.map((r) => toUiMessage(r, this.messageOwnContext())).reverse();
     this.hasMoreOlder = page.length === PAGE_SIZE;
     await this.refreshConversations();
-    await this.loadSafetyFor(conversationId);
+    if (kind === 'direct') {
+      await this.loadSafetyFor(conversationId);
+    } else {
+      this.activeSafetyDigits = null;
+    }
   }
 
   async loadOlder(): Promise<void> {
@@ -509,8 +900,7 @@ export class ChatStore {
     this.loadingOlder = true;
     try {
       const page = await this.vault.getMessagesPage(this.activeConversationId, first.createdAt, PAGE_SIZE);
-      const ownHex = this.own?.deviceIdHex ?? null;
-      const older = page.map((r) => toUiMessage(r, ownHex)).reverse();
+      const older = page.map((r) => toUiMessage(r, this.messageOwnContext())).reverse();
       const known = new Set(this.messages.map((m) => m.id));
       this.messages = [...older.filter((m) => !known.has(m.id)), ...this.messages];
       this.hasMoreOlder = page.length === PAGE_SIZE;
@@ -546,10 +936,14 @@ export class ChatStore {
     globalThis.crypto.getRandomValues(msgId);
     const idHex = bytesToHex(msgId);
     const createdAt = this.nextCreatedAt();
+    const active = this.activeConversation;
+    const isGroup = active?.kind === 'group';
     const optimistic: UiMessage = {
       id: idHex,
       conversationId: peerHex,
       senderDeviceIdHex: this.own?.deviceIdHex ?? '',
+      ...(this.ownUserIdHex !== null ? { senderUserIdHex: this.ownUserIdHex } : {}),
+      ...(isGroup ? { groupIdHex: peerHex } : {}),
       mine: true,
       text: trimmed,
       kind: 'text',
@@ -558,6 +952,21 @@ export class ChatStore {
     };
     this.messages = [...this.messages, optimistic];
     try {
+      if (isGroup) {
+        const meta = this.activeGroup;
+        if (meta === null) throw new Error('group metadata not loaded');
+        const result = await this.messaging.sendGroupText({
+          groupIdHex: peerHex,
+          meta,
+          text: trimmed,
+          idHex,
+          createdAt,
+          title: active?.title,
+        });
+        this.messages = this.messages.map((m) => (m.id === idHex ? { ...m, status: result.status } : m));
+        await this.refreshConversations();
+        return;
+      }
       const result = await this.messaging.sendText({
         peerDeviceIdHex: peerHex,
         conversationId: peerHex,
@@ -632,6 +1041,13 @@ export class ChatStore {
     try {
       const raw = new Uint8Array(await file.arrayBuffer());
       const processed = await this.ensureMediaClient().processImage(raw, file.type || 'application/octet-stream');
+      const groupMeta = this.activeConversation?.kind === 'group' ? this.activeGroup : null;
+      if (processed.data.length > SMALL_MEDIA_MAX_BYTES && groupMeta !== null) {
+        URL.revokeObjectURL(localPreviewUrl);
+        this.mediaSendFailed(idHex, 'This photo is still too large for a group message. Try a smaller image.');
+        await this.refreshConversations();
+        return;
+      }
       if (processed.data.length > SMALL_MEDIA_MAX_BYTES) {
         // Still too large after compression: never relay it — P2P file lane.
         const baseName = file.name.replace(/\.[^.]+$/, '') || 'photo';
@@ -652,24 +1068,36 @@ export class ChatStore {
         });
         return;
       }
-      const result: SendMediaResult = await this.messaging.sendMedia({
-        peerDeviceIdHex: peerHex,
-        conversationId: peerHex,
-        data: processed.data,
-        thumbnail: processed.placeholder,
-        idHex,
-        createdAt,
-        title,
-        meta: {
-          kind: 'image',
-          filename: file.name,
-          contentType: processed.contentType,
-          width: processed.width,
-          height: processed.height,
-          durationMs: 0,
-          peaks: [],
-        },
-      });
+      const imageMeta = {
+        kind: 'image' as const,
+        filename: file.name,
+        contentType: processed.contentType,
+        width: processed.width,
+        height: processed.height,
+        durationMs: 0,
+        peaks: [],
+      };
+      const result: SendMediaResult = groupMeta !== null
+        ? await this.messaging.sendGroupMedia({
+            groupIdHex: peerHex,
+            group: groupMeta,
+            data: processed.data,
+            thumbnail: processed.placeholder,
+            idHex,
+            createdAt,
+            title,
+            meta: imageMeta,
+          })
+        : await this.messaging.sendMedia({
+            peerDeviceIdHex: peerHex,
+            conversationId: peerHex,
+            data: processed.data,
+            thumbnail: processed.placeholder,
+            idHex,
+            createdAt,
+            title,
+            meta: imageMeta,
+          });
       this.updateLocalMessage(idHex, {
         status: result.status,
         mediaHash: result.mediaHash,
@@ -702,23 +1130,35 @@ export class ChatStore {
     const createdAt = this.messages.find((m) => m.id === idHex)?.createdAt ?? this.nextCreatedAt();
     try {
       const data = new Uint8Array(await info.blob.arrayBuffer());
-      const result = await this.messaging.sendMedia({
-        peerDeviceIdHex: peerHex,
-        conversationId: peerHex,
-        data,
-        idHex,
-        createdAt,
-        title: this.activeConversation?.title,
-        meta: {
-          kind: 'voice',
-          filename: 'voice-note',
-          contentType: info.contentType,
-          width: 0,
-          height: 0,
-          durationMs: info.durationMs,
-          peaks: info.peaks,
-        },
-      });
+      const voiceMeta = {
+        kind: 'voice' as const,
+        filename: 'voice-note',
+        contentType: info.contentType,
+        width: 0,
+        height: 0,
+        durationMs: info.durationMs,
+        peaks: info.peaks,
+      };
+      const groupMeta = this.activeConversation?.kind === 'group' ? this.activeGroup : null;
+      const result = groupMeta !== null
+        ? await this.messaging.sendGroupMedia({
+            groupIdHex: peerHex,
+            group: groupMeta,
+            data,
+            idHex,
+            createdAt,
+            title: this.activeConversation?.title,
+            meta: voiceMeta,
+          })
+        : await this.messaging.sendMedia({
+            peerDeviceIdHex: peerHex,
+            conversationId: peerHex,
+            data,
+            idHex,
+            createdAt,
+            title: this.activeConversation?.title,
+            meta: voiceMeta,
+          });
       this.updateLocalMessage(idHex, {
         status: result.status,
         mediaHash: result.mediaHash,
@@ -749,6 +1189,12 @@ export class ChatStore {
     const title = this.activeConversation?.title;
     try {
       const data = new Uint8Array(await file.arrayBuffer());
+      const groupMeta = this.activeConversation?.kind === 'group' ? this.activeGroup : null;
+      if (data.length > SMALL_MEDIA_MAX_BYTES && groupMeta !== null) {
+        this.mediaSendFailed(idHex, 'Files over 1.8 MB cannot be sent to groups yet — P2P group transfers are a follow-up.');
+        await this.refreshConversations();
+        return;
+      }
       if (data.length > SMALL_MEDIA_MAX_BYTES) {
         this.updateLocalMessage(idHex, { transferId: idHex, transferState: 'waiting' });
         await this.sendLargeFileInternal({
@@ -757,23 +1203,34 @@ export class ChatStore {
         });
         return;
       }
-      const result = await this.messaging.sendMedia({
-        peerDeviceIdHex: peerHex,
-        conversationId: peerHex,
-        data,
-        idHex,
-        createdAt,
-        title,
-        meta: {
-          kind: 'file',
-          filename: file.name,
-          contentType: file.type || 'application/octet-stream',
-          width: 0,
-          height: 0,
-          durationMs: 0,
-          peaks: [],
-        },
-      });
+      const fileMeta = {
+        kind: 'file' as const,
+        filename: file.name,
+        contentType: file.type || 'application/octet-stream',
+        width: 0,
+        height: 0,
+        durationMs: 0,
+        peaks: [],
+      };
+      const result = groupMeta !== null
+        ? await this.messaging.sendGroupMedia({
+            groupIdHex: peerHex,
+            group: groupMeta,
+            data,
+            idHex,
+            createdAt,
+            title,
+            meta: fileMeta,
+          })
+        : await this.messaging.sendMedia({
+            peerDeviceIdHex: peerHex,
+            conversationId: peerHex,
+            data,
+            idHex,
+            createdAt,
+            title,
+            meta: fileMeta,
+          });
       this.updateLocalMessage(idHex, { status: result.status, mediaHash: result.mediaHash });
     } catch {
       this.mediaSendFailed(idHex, 'File could not be sent. It stays on this device — check the relay connection and try again.');
@@ -1031,7 +1488,7 @@ export class ChatStore {
       if (isActive && !this.messages.some((m) => m.id === snap.messageId)) {
         const created = await vault.getMessage(snap.messageId).catch(() => null);
         if (created !== null) {
-          this.messages = [...this.messages, toUiMessage(created, this.own?.deviceIdHex ?? null)];
+          this.messages = [...this.messages, toUiMessage(created, this.messageOwnContext())];
         }
       }
       await this.refreshConversations();

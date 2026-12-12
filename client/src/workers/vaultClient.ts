@@ -21,7 +21,14 @@ import type {
   MessageRecord,
   OutboxRecord,
 } from '../storage/db';
-import type { PublicIdentityBundle } from './vaultService';
+import type {
+  DeviceCertificate,
+  DeviceDirectoryView,
+  OwnDeviceInfo,
+  PublicIdentityBundle,
+  SignedGroupMetadata,
+  UserIdentityPublic,
+} from './vaultService';
 import type { MediaHeaderMeta } from '../transport/mediaEnvelope';
 
 export type { MediaHeaderMeta };
@@ -155,6 +162,96 @@ export class VaultClient {
   /** 60-digit safety number for (own identity, peer Ed25519 pubkey), computed in-worker. */
   safetyNumberFor(peerEd25519PublicKeyHex: string): Promise<{ digits: string; formatted: string; qrPayload: string }> {
     return this.call('safetyNumber', { peerEd25519PublicKeyHex });
+  }
+
+  // --- multi-device / linking / groups (Prompt 09) ---
+
+  ensureUserIdentity(): Promise<UserIdentityPublic> {
+    return this.call<UserIdentityPublic>('ensureUserIdentity', {});
+  }
+
+  getUserIdentityPublic(): Promise<UserIdentityPublic | null> {
+    return this.call<UserIdentityPublic | null>('getUserIdentityPublic', {});
+  }
+
+  listOwnDevices(): Promise<OwnDeviceInfo[]> {
+    return this.call<OwnDeviceInfo[]>('listOwnDevices', {});
+  }
+
+  issueDeviceCertificate(input: {
+    deviceIdHex: string;
+    ed25519PubKeyHex: string;
+    x25519PubKeyHex: string;
+    label?: string;
+  }): Promise<DeviceCertificate> {
+    return this.call<DeviceCertificate>('issueDeviceCertificate', input);
+  }
+
+  revokeDevice(deviceIdHex: string, reason?: string): Promise<unknown> {
+    return this.call('revokeDevice', { deviceIdHex, ...(reason !== undefined ? { reason } : {}) });
+  }
+
+  getDeviceDirectory(): Promise<DeviceDirectoryView> {
+    return this.call<DeviceDirectoryView>('getDeviceDirectory', {});
+  }
+
+  importUserDevices(input: {
+    userIdHex: string;
+    userEd25519PublicKeyHex: string;
+    certificates: DeviceCertificate[];
+    revocations?: unknown[];
+  }): Promise<{ imported: number; revocations: number }> {
+    return this.call('importUserDevices', input);
+  }
+
+  createLinkRequest(label?: string): Promise<{ request: unknown; requestText: string }> {
+    return this.call('createLinkRequest', label !== undefined ? { label } : {});
+  }
+
+  createLinkTransfer(input: {
+    requestText: string;
+    includeRecentMessages?: boolean;
+    recentLimitPerConversation?: number;
+  }): Promise<{ transferText: string; certificate: DeviceCertificate }> {
+    return this.call('createLinkTransfer', input);
+  }
+
+  installLinkTransfer(transferText: string): Promise<{
+    userIdHex: string;
+    contactsImported: number;
+    conversationsImported: number;
+    messagesImported: number;
+    groupsImported: number;
+  }> {
+    return this.call('installLinkTransfer', { transferText });
+  }
+
+  createGroup(input: {
+    name: string;
+    members: Array<{ userIdHex: string; displayName: string }>;
+  }): Promise<SignedGroupMetadata> {
+    return this.call<SignedGroupMetadata>('createGroup', input);
+  }
+
+  getGroup(groupIdHex: string): Promise<SignedGroupMetadata | null> {
+    return this.call<SignedGroupMetadata | null>('getGroup', { groupIdHex });
+  }
+
+  listGroups(): Promise<SignedGroupMetadata[]> {
+    return this.call<SignedGroupMetadata[]>('listGroups', {});
+  }
+
+  putGroup(meta: SignedGroupMetadata): Promise<SignedGroupMetadata> {
+    return this.call<SignedGroupMetadata>('putGroup', { meta });
+  }
+
+  updateGroupMembership(input: {
+    groupIdHex: string;
+    action: 'add' | 'remove';
+    userIdHex: string;
+    displayName?: string;
+  }): Promise<SignedGroupMetadata> {
+    return this.call<SignedGroupMetadata>('updateGroupMembership', input);
   }
 
   async getPeerDevice(deviceIdHex: string): Promise<{

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"os"
 	"strings"
@@ -79,6 +80,47 @@ func TestRunInviteMissingSecretAndBadTTL(t *testing.T) {
 	}
 	if code := run([]string{"invite", "--ttl", "bogus"}, withSecret, out, errOut); code != 2 {
 		t.Fatalf("unparsable ttl exit = %d, want 2", code)
+	}
+}
+
+func TestRunVapidGenEmitsUsableKeysToStdoutOnly(t *testing.T) {
+	out := tempOutputFile(t)
+	errOut := tempOutputFile(t)
+	noEnv := func(string) string { return "" }
+	if code := run([]string{"vapid-gen"}, noEnv, out, errOut); code != 0 {
+		t.Fatalf("vapid-gen exit = %d, stderr: %s", code, readFile(t, errOut))
+	}
+	text := readFile(t, out)
+	var pub, priv string
+	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+		switch {
+		case strings.HasPrefix(line, "NULLWIRE_VAPID_PUBLIC_KEY="):
+			pub = strings.TrimPrefix(line, "NULLWIRE_VAPID_PUBLIC_KEY=")
+		case strings.HasPrefix(line, "NULLWIRE_VAPID_PRIVATE_KEY="):
+			priv = strings.TrimPrefix(line, "NULLWIRE_VAPID_PRIVATE_KEY=")
+		}
+	}
+	pubBytes, err := base64.RawURLEncoding.DecodeString(pub)
+	if err != nil || len(pubBytes) != 65 || pubBytes[0] != 0x04 {
+		t.Fatalf("public key line %q: decoded %d bytes (err %v), want 65-byte point", pub, len(pubBytes), err)
+	}
+	privBytes, err := base64.RawURLEncoding.DecodeString(priv)
+	if err != nil || len(privBytes) != 32 {
+		t.Fatalf("private key line %q: decoded %d bytes (err %v), want 32", priv, len(privBytes), err)
+	}
+	if pub == priv || strings.Contains(readFile(t, errOut), pub) || strings.Contains(readFile(t, errOut), priv) {
+		t.Fatal("key material leaked to stderr or pub == priv")
+	}
+	// A second run mints a different pair; unexpected args are usage errors.
+	out2 := tempOutputFile(t)
+	if code := run([]string{"vapid-gen"}, noEnv, out2, errOut); code != 0 {
+		t.Fatalf("second vapid-gen exit = %d", code)
+	}
+	if !strings.Contains(readFile(t, out2), pub) && strings.TrimSpace(readFile(t, out2)) == strings.TrimSpace(text) {
+		t.Fatal("second vapid-gen repeated the first key pair")
+	}
+	if code := run([]string{"vapid-gen", "extra"}, noEnv, out2, errOut); code != 2 {
+		t.Fatalf("vapid-gen with args exit = %d, want 2", code)
 	}
 }
 

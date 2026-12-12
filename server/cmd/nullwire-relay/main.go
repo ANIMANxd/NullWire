@@ -4,6 +4,7 @@
 //
 //	nullwire-relay [serve] [--addr HOST:PORT] [--static-dir DIR]
 //	nullwire-relay invite [--ttl DURATION]
+//	nullwire-relay vapid-gen
 //
 // The default (no subcommand, or "serve") runs the WebSocket relay until
 // SIGINT/SIGTERM, then gracefully shuts down and zeroes the RAM mailbox.
@@ -27,11 +28,22 @@
 //	                          host differs from the bind host)
 //	NULLWIRE_HANDSHAKE_BURST  per-IP pre-auth handshake burst (default 5/min;
 //	                          raise when many clients share one tunnel source IP)
+//	NULLWIRE_VAPID_PUBLIC_KEY / NULLWIRE_VAPID_PRIVATE_KEY
+//	                          VAPID key pair for metadata-free Web Push wakes
+//	                          (generate once with `vapid-gen`); the public
+//	                          key must also be baked into the client build
+//	                          as VITE_VAPID_PUBLIC_KEY
+//	NULLWIRE_VAPID_SUBJECT    VAPID subject (mailto: address or https URL)
 //
 // The "invite" subcommand mints a signed, expiring, single-use invite
 // token (prints only the token, hex, to stdout) using
 // NULLWIRE_INVITE_SECRET, so the admin can admit a new friend without
 // restarting the server. The secret itself is never printed or logged.
+//
+// The "vapid-gen" subcommand prints a fresh VAPID key pair as env-var
+// lines to stdout for the operator to store in their environment (the
+// private key is a secret: it is printed once, to the operator's stdout,
+// never logged, and never written to disk by this binary).
 //
 // Zero-disk invariant: this binary never writes files and its logs carry
 // only coarse operational status — no IPs, keys, device IDs, or payloads.
@@ -52,6 +64,7 @@ import (
 	"nullwire/server/internal/auth"
 	"nullwire/server/internal/hub"
 	"nullwire/server/internal/mailbox"
+	"nullwire/server/internal/push"
 	"nullwire/server/internal/server"
 	"nullwire/server/internal/turn"
 )
@@ -67,13 +80,15 @@ func run(args []string, getenv func(string) string, stdout, stderr *os.File) int
 		switch args[0] {
 		case "invite":
 			return runInvite(args[1:], getenv, stdout, stderr)
+		case "vapid-gen":
+			return runVapidGen(args[1:], stdout, stderr)
 		case "serve":
 			args = args[1:]
 		case "-h", "--help", "help":
-			fmt.Fprintln(stdout, "usage: nullwire-relay [serve] [--addr HOST:PORT] [--static-dir DIR] | invite [--ttl DURATION]")
+			fmt.Fprintln(stdout, "usage: nullwire-relay [serve] [--addr HOST:PORT] [--static-dir DIR] | invite [--ttl DURATION] | vapid-gen")
 			return 0
 		default:
-			fmt.Fprintln(stderr, "nullwire-relay: unknown subcommand (want serve or invite)")
+			fmt.Fprintln(stderr, "nullwire-relay: unknown subcommand (want serve, invite or vapid-gen)")
 			return 2
 		}
 	}
@@ -165,6 +180,15 @@ func runServe(args []string, getenv func(string) string, logger *log.Logger) int
 		Logger:    logger,
 	}
 	cfg.TurnProvider = turnProvider
+	// VAPID push wakes (Prompt 08): RAM-only subscriptions, metadata-free
+	// payloads. An unconfigured/incomplete triple leaves the dispatcher
+	// disabled (push.New logs only a coarse line); the relay still works.
+	cfg.Push = push.New(push.Config{
+		PublicKey:  getenv("NULLWIRE_VAPID_PUBLIC_KEY"),
+		PrivateKey: getenv("NULLWIRE_VAPID_PRIVATE_KEY"),
+		Subject:    getenv("NULLWIRE_VAPID_SUBJECT"),
+		Logger:     logger,
+	})
 	if origins := getenv("NULLWIRE_ALLOWED_ORIGINS"); origins != "" {
 		for _, origin := range strings.Split(origins, ",") {
 			if trimmed := strings.TrimSpace(origin); trimmed != "" {
@@ -219,5 +243,30 @@ func runInvite(args []string, getenv func(string) string, stdout, stderr *os.Fil
 	// Only the token goes to stdout (for the operator to hand to a friend
 	// out-of-band); the secret is never printed.
 	fmt.Fprintf(stdout, "%x\n", token[:])
+	return 0
+}
+
+// runVapidGen prints a fresh VAPID key pair as NULLWIRE_VAPID_* env lines
+// to stdout (for the operator to put in their environment, plus the
+// public key into the client build as VITE_VAPID_PUBLIC_KEY). Nothing is
+// written to disk and nothing is logged; the private key appears only on
+// the operator's stdout, once.
+func runVapidGen(args []string, stdout, stderr *os.File) int {
+	fs := flag.NewFlagSet("vapid-gen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "nullwire-relay vapid-gen: unexpected arguments")
+		return 2
+	}
+	publicKey, privateKey, err := push.GenerateVAPIDKeys()
+	if err != nil {
+		fmt.Fprintln(stderr, "nullwire-relay vapid-gen: key generation failed")
+		return 1
+	}
+	fmt.Fprintf(stdout, "NULLWIRE_VAPID_PUBLIC_KEY=%s\n", publicKey)
+	fmt.Fprintf(stdout, "NULLWIRE_VAPID_PRIVATE_KEY=%s\n", privateKey)
 	return 0
 }

@@ -17,14 +17,18 @@
  */
 
 import { hexToBytes } from '../crypto/bytes';
+import type { DeviceCertificate } from '../crypto/deviceLink';
 
 export interface ContactCard {
-  version: 1;
+  version: 1 | 2;
   userId: string;
   deviceIdHex: string;
   ed25519PublicKeyHex: string;
   x25519PublicKeyHex: string;
   displayName?: string;
+  /** v2 (Prompt 09): user master public key + certified device list. */
+  userEd25519PublicKeyHex?: string;
+  devices?: DeviceCertificate[];
 }
 
 const HEX32 = /^[0-9a-fA-F]{32}$/;
@@ -40,12 +44,12 @@ function utf8ToBase64Url(text: string): string {
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 
-function base64UrlToUtf8(text: string): string {
+function base64UrlToUtf8(text: string, maxBytes: number = MAX_NAME_BYTES): string {
   const b64 = text.replaceAll('-', '+').replaceAll('_', '/');
   const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
   const binary = atob(padded);
   const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-  if (bytes.length > MAX_NAME_BYTES) {
+  if (bytes.length > maxBytes) {
     throw new Error('contact card: display name too long');
   }
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -66,12 +70,93 @@ function validateHexFields(deviceIdHex: string, edHex: string, xHex: string): vo
   }
 }
 
-/** Encode a card as the canonical `nullwire://contact/v1/…` link string. */
+function parseV2Devices(raw: unknown): DeviceCertificate[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 30) {
+    throw new Error('contact card: invalid device list');
+  }
+  return raw.map((entry) => {
+    if (typeof entry !== 'object' || entry === null) throw new Error('contact card: invalid device certificate');
+    const c = entry as Record<string, unknown>;
+    const str = (key: string): string => {
+      const v = c[key];
+      if (typeof v !== 'string') throw new Error(`contact card: invalid certificate ${key}`);
+      return v;
+    };
+    const num = (key: string): number => {
+      const v = c[key];
+      if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`contact card: invalid certificate ${key}`);
+      return Math.trunc(v);
+    };
+    const deviceIdHex = str('deviceIdHex').toLowerCase();
+    const ed = str('deviceEd25519PublicKeyHex').toLowerCase();
+    const x = str('deviceX25519PublicKeyHex').toLowerCase();
+    validateHexFields(deviceIdHex, ed, x);
+    const userIdHex = str('userIdHex').toLowerCase();
+    const signatureHex = str('signatureHex').toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(userIdHex) || !/^[0-9a-f]{128}$/.test(signatureHex)) {
+      throw new Error('contact card: invalid certificate keys');
+    }
+    return {
+      version: 1,
+      userIdHex,
+      deviceIdHex,
+      deviceEd25519PublicKeyHex: ed,
+      deviceX25519PublicKeyHex: x,
+      label: str('label').slice(0, 64),
+      issuedAtMs: num('issuedAtMs'),
+      expiresAtMs: num('expiresAtMs'),
+      signatureHex,
+    };
+  });
+}
+
+function parseV2Object(obj: Record<string, unknown>): ContactCard {
+  const str = (key: string): string => {
+    const v = obj[key];
+    if (typeof v !== 'string') throw new Error(`contact card: missing ${key}`);
+    return v;
+  };
+  const userId = str('userId').toLowerCase();
+  const userEd = str('userEd25519PublicKeyHex').toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(userId) || !/^[0-9a-f]{64}$/.test(userEd)) {
+    throw new Error('contact card: invalid user keys');
+  }
+  const devices = parseV2Devices(obj['devices']);
+  const primary = devices.find((d) => d.deviceIdHex === str('deviceIdHex').toLowerCase());
+  if (primary === undefined) throw new Error('contact card: primary device not in certificate list');
+  const name = obj['displayName'];
+  return {
+    version: 2,
+    userId,
+    userEd25519PublicKeyHex: userEd,
+    deviceIdHex: primary.deviceIdHex,
+    ed25519PublicKeyHex: primary.deviceEd25519PublicKeyHex,
+    x25519PublicKeyHex: primary.deviceX25519PublicKeyHex,
+    devices,
+    ...(typeof name === 'string' && name.trim().length > 0 ? { displayName: name.trim() } : {}),
+  };
+}
+
+/** Encode a card as the canonical `nullwire://contact/v1/…` (or v2) link string. */
 export function encodeContactCard(card: ContactCard): string {
   const device = card.deviceIdHex.toLowerCase();
   const ed = card.ed25519PublicKeyHex.toLowerCase();
   const x = card.x25519PublicKeyHex.toLowerCase();
   validateHexFields(device, ed, x);
+  if (card.version === 2) {
+    if (card.userEd25519PublicKeyHex === undefined || card.devices === undefined) {
+      throw new Error('contact card: v2 card missing user key/devices');
+    }
+    const payload = {
+      version: 2,
+      userId: card.userId.toLowerCase(),
+      userEd25519PublicKeyHex: card.userEd25519PublicKeyHex.toLowerCase(),
+      deviceIdHex: device,
+      devices: card.devices,
+      ...(card.displayName?.trim() ? { displayName: card.displayName.trim() } : {}),
+    };
+    return `nullwire://contact/v2/${utf8ToBase64Url(JSON.stringify(payload))}`;
+  }
   const base = `nullwire://contact/v1/${device}/${ed}/${x}`;
   const name = card.displayName?.trim();
   return name ? `${base}/${utf8ToBase64Url(name)}` : base;
@@ -80,7 +165,7 @@ export function encodeContactCard(card: ContactCard): string {
 /** Parse a deep link, JSON object, or separator-joined hex triple. */
 export function parseContactCard(text: string): ContactCard {
   const trimmed = text.trim();
-  if (trimmed.length === 0 || trimmed.length > 4096) {
+  if (trimmed.length === 0 || trimmed.length > 16384) {
     throw new Error('contact card: empty or oversized input');
   }
 
@@ -99,6 +184,9 @@ export function parseContactCard(text: string): ContactCard {
       }
       return v;
     };
+    if (obj['version'] === 2) {
+      return parseV2Object(obj);
+    }
     const deviceIdHex = str('deviceIdHex').toLowerCase();
     const ed = str('ed25519PublicKeyHex').toLowerCase();
     const x = str('x25519PublicKeyHex').toLowerCase();
@@ -112,6 +200,25 @@ export function parseContactCard(text: string): ContactCard {
       x25519PublicKeyHex: x,
       ...(typeof name === 'string' && name.trim().length > 0 ? { displayName: name.trim() } : {}),
     };
+  }
+
+  // v2 deep link: base64url(JSON) payload.
+  const linkPrefixV2 = 'nullwire://contact/v2/';
+  if (trimmed.startsWith(linkPrefixV2)) {
+    let json: string;
+    try {
+      json = base64UrlToUtf8(trimmed.slice(linkPrefixV2.length), 16384);
+    } catch {
+      throw new Error('contact card: malformed v2 link');
+    }
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(json) as Record<string, unknown>;
+    } catch {
+      throw new Error('contact card: malformed v2 link');
+    }
+    if (obj['version'] !== 2) throw new Error('contact card: malformed v2 link');
+    return parseV2Object(obj);
   }
 
   // Canonical deep link.

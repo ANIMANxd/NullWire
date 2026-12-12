@@ -8,6 +8,7 @@
   import ChatView from './ChatView.svelte';
   import ConversationInspector from './ConversationInspector.svelte';
   import ConversationList from './ConversationList.svelte';
+  import CreateGroupModal from './CreateGroupModal.svelte';
   import Icon from './icons/Icon.svelte';
   import Onboarding from './Onboarding.svelte';
   import SettingsSheet from './SettingsSheet.svelte';
@@ -15,6 +16,7 @@
   const store = new ChatStore();
 
   let showAddFriend = $state(false);
+  let showCreateGroup = $state(false);
   let showSettings = $state(false);
   let mobilePanel = $state<'none' | 'calls' | 'vault'>('none');
 
@@ -82,6 +84,9 @@
         {store}
         onAddFriend={() => {
           showAddFriend = true;
+        }}
+        onCreateGroup={() => {
+          showCreateGroup = true;
         }}
         onOpenSettings={() => {
           showSettings = true;
@@ -153,6 +158,18 @@
     </div>
   {/if}
 {/if}
+
+<CreateGroupModal
+  open={showCreateGroup}
+  {store}
+  onClose={() => {
+    showCreateGroup = false;
+  }}
+  onCreated={(groupIdHex) => {
+    showCreateGroup = false;
+    void store.selectConversation(groupIdHex);
+  }}
+/>
 
 <AddFriend
   open={showAddFriend}

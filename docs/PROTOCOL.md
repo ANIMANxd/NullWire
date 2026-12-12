@@ -225,7 +225,13 @@ bytes are rejected.
 
 Total length is therefore `2 + endpointLen + 2 + 65 + 2 + 16 = 87 + endpointLen`.
 Running out of bytes at any field is `invalid payload length`. Note: the relay
-stores subscriptions in RAM only and never logs endpoints or keys (Milestone 8).
+stores subscriptions in RAM only and never logs endpoints or keys. Clients
+re-register on every WebSocket authentication (a relay restart forgets them);
+when a message is queued for a disconnected device the relay fires one
+debounced (max one per 15s per device) VAPID wake whose payload is always the
+fixed generic `{"t":"wake"}` — it carries no sender, chat, or device IDs (the
+client service worker displays the same visible notification for every push).
+Push-service `404`/`410` responses evict the stored subscription.
 
 ### 4.11 `PING` / `PONG` — exactly 0 bytes
 

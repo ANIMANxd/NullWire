@@ -1,28 +1,46 @@
 /**
- * E2EE 1-to-1 text messaging service (Prompt 05).
+ * E2EE messaging service (Prompts 05/06/09).
  *
- * Sits between the UI store and the two worker/transport edges:
- *  - sending: persist `queued` → (X3DH bootstrap on first message) →
- *    ratchet-encrypt in the vault worker → wrap envelope → enqueue the
- *    encoded MSG_SEND frame in the encrypted outbox → transmit when the
- *    socket is up (`queued → sent`), staying queued for the reconnect
- *    flush otherwise. The outbox entry is removed only on the recipient's
- *    forwarded MSG_ACK (`sent → delivered`).
- *  - receiving: dedupe by MsgID → decrypt (creating the responder session
- *    from the outer X3DH bootstrap on first contact) → persist via the
- *    worker. Only then does the transport dispatch MSG_ACK, so a mailbox
- *    copy is wiped server-side only after durable local persistence.
+ * 1-to-1 sends fan out per verified device (multi-device directory,
+ * Prompt 09): one ratchet ciphertext + frame per recipient device, plus
+ * self-sync copies to the sender's own other devices. Group sends use
+ * the same per-device ratchets with group payloads inside; group
+ * metadata/control and device-directory updates travel as E2EE control
+ * payloads on the same sessions (no server group state, §1 invariants).
  *
- * Message payloads at rest are `{ text }` JSON inside the encrypted DB
- * rows (Prompt 04 seals them); plaintext exists only in worker memory and
- * in the UI store's in-memory window.
+ * Sending: persist `queued` → (X3DH bootstrap on first message to a
+ * device) → ratchet-encrypt in the vault worker → wrap envelope →
+ * enqueue each encoded MSG_SEND frame in the encrypted outbox (keyed
+ * `<midHex>:<deviceHex>`) → transmit when the socket is up (`sent`).
+ * An outbox entry is removed only on that copy's forwarded MSG_ACK;
+ * the message row flips to `delivered` on the first DELIVERED ack.
+ *
+ * Receiving: dedupe (by frame id, by relay-path candidate mid, then by
+ * inner mid) → decrypt (creating the responder session from the outer
+ * X3DH bootstrap on first contact) → resolve conversation (direct vs
+ * group vs self-sync via the device directory) → persist. Only then
+ * does the transport dispatch MSG_ACK.
+ *
+ * Inner payloads are JSON for structured kinds (text/group-text/
+ * group-control/device-directory) and legacy raw UTF-8 text otherwise.
+ * Resolved sender *user* always comes from the device directory keyed
+ * by the relay-authenticated sender device — inner sender fields are
+ * routing hints for self-sync/group addressing, never identity proof.
  */
 
 import { bytesToHex, compareBytes, hexToBytes, utf8Encode } from '../crypto/bytes';
+import type { SignedGroupMetadata } from '../crypto/group';
+// Sodium-free planning/parsing only: importing crypto/group at runtime
+// would pull libsodium into the main-thread bundle (AGENTS.md §1.3).
+// Signature verification happens in the vault worker (putGroup/import).
+import { buildFanOutPlan, parseSignedGroupMetadata, type FanOutDeviceRef } from '../crypto/groupPlan';
+import type { DeviceCertificate, DeviceRevocation } from '../crypto/deviceLink';
 import { buildEnvelope, parseEnvelope, type ParsedEnvelope, type X3dhBootstrap } from '../transport/envelope';
 import { encodeMediaWire, parseMediaWire, type MediaHeaderMeta } from '../transport/mediaEnvelope';
+import { decodeFrame } from '../protocol';
 import type { DeliverEvent, DeliverResult, WsClient } from '../transport/wsClient';
 import type { VaultClient } from '../workers/vaultClient';
+import type { DeviceDirectoryView } from '../workers/vaultService';
 import type { ContactCard } from './contactCard';
 
 const MAX_PREVIEW_CHARS = 120;
@@ -45,12 +63,27 @@ export interface SendMediaInput {
   title?: string;
 }
 
+export interface SendGroupMediaInput extends Omit<SendMediaInput, 'peerDeviceIdHex' | 'conversationId' | 'meta'> {
+  groupIdHex: string;
+  group: SignedGroupMetadata;
+  meta: MediaHeaderMeta;
+}
+
 export interface SendMediaResult {
   idHex: string;
   status: 'queued' | 'sent';
   mediaHash: string;
   placeholderHash: string | null;
   mode: 'relay' | 'p2p' | 'queued';
+}
+
+export interface SendGroupTextInput {
+  groupIdHex: string;
+  meta: SignedGroupMetadata;
+  text: string;
+  idHex?: string;
+  createdAt?: number;
+  title?: string;
 }
 
 function formatDurationPreview(durationMs: number): string {
@@ -125,9 +158,110 @@ function random16(): Uint8Array {
   return out;
 }
 
+// --- inner payloads -----------------------------------------------------------
+
+type InnerPayload =
+  | {
+      kind: 'text';
+      text: string;
+      midHex: string;
+      senderUserIdHex?: string;
+      senderDeviceIdHex: string;
+      peerUserIdHex?: string;
+    }
+  | {
+      kind: 'group-text';
+      groupIdHex: string;
+      epoch: number;
+      midHex: string;
+      senderUserIdHex: string;
+      senderDeviceIdHex: string;
+      text: string;
+    }
+  | { kind: 'group-control'; meta: SignedGroupMetadata }
+  | {
+      kind: 'device-directory';
+      userIdHex: string;
+      userEd25519PublicKeyHex: string;
+      certificates: DeviceCertificate[];
+      revocations: DeviceRevocation[];
+    };
+
+function parseInnerPayload(plaintext: Uint8Array): InnerPayload | { kind: 'legacy'; text: string } | { kind: 'invalid' } {
+  let raw: string;
+  try {
+    raw = new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
+  } catch {
+    return { kind: 'invalid' };
+  }
+  if (!raw.startsWith('{')) return { kind: 'legacy', text: raw };
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return { kind: 'legacy', text: raw };
+  }
+  const kind = obj['kind'];
+  const str = (key: string): string | null => (typeof obj[key] === 'string' ? (obj[key] as string) : null);
+  if (kind === 'text') {
+    const text = str('text');
+    const midHex = str('midHex');
+    const senderDeviceIdHex = str('senderDeviceIdHex');
+    if (text === null || midHex === null || senderDeviceIdHex === null) return { kind: 'invalid' };
+    return {
+      kind: 'text',
+      text,
+      midHex,
+      senderDeviceIdHex,
+      ...(str('senderUserIdHex') !== null ? { senderUserIdHex: str('senderUserIdHex') as string } : {}),
+      ...(str('peerUserIdHex') !== null ? { peerUserIdHex: str('peerUserIdHex') as string } : {}),
+    };
+  }
+  if (kind === 'group-text') {
+    const groupIdHex = str('groupIdHex');
+    const midHex = str('midHex');
+    const senderUserIdHex = str('senderUserIdHex');
+    const senderDeviceIdHex = str('senderDeviceIdHex');
+    const text = str('text');
+    const epoch = obj['epoch'];
+    if (groupIdHex === null || midHex === null || senderUserIdHex === null || senderDeviceIdHex === null ||
+      text === null || typeof epoch !== 'number') {
+      return { kind: 'invalid' };
+    }
+    return { kind: 'group-text', groupIdHex, epoch, midHex, senderUserIdHex, senderDeviceIdHex, text };
+  }
+  if (kind === 'group-control') {
+    try {
+      return { kind: 'group-control', meta: parseSignedGroupMetadata(obj['meta']) };
+    } catch {
+      return { kind: 'invalid' };
+    }
+  }
+  if (kind === 'device-directory') {
+    const userIdHex = str('userIdHex');
+    const userEd25519PublicKeyHex = str('userEd25519PublicKeyHex');
+    if (userIdHex === null || userEd25519PublicKeyHex === null || !Array.isArray(obj['certificates'])) {
+      return { kind: 'invalid' };
+    }
+    // Certificates/revocations are strictly validated by the vault import.
+    return {
+      kind: 'device-directory',
+      userIdHex,
+      userEd25519PublicKeyHex,
+      certificates: obj['certificates'] as DeviceCertificate[],
+      revocations: Array.isArray(obj['revocations']) ? (obj['revocations'] as DeviceRevocation[]) : [],
+    };
+  }
+  return { kind: 'legacy', text: raw };
+}
+
 export class MessagingService {
   /** Optional P2P fast lane for small media, wired by the store (Prompt 06). */
   p2pMediaLane: P2pMediaLane | null = null;
+  /** Set by the store: is this conversation currently open (unread policy)? */
+  activeConversationChecker: ((conversationId: string) => boolean) | null = null;
+  /** Set by the store: a message was just persisted (row id + conversation). */
+  onPersisted: ((info: { messageIdHex: string; conversationIdHex: string; senderDeviceIdHex: string }) => void) | null = null;
 
   private readonly vault: VaultClient;
   private readonly transport: WsClient;
@@ -135,6 +269,7 @@ export class MessagingService {
   private readonly now: () => number;
   private ownDeviceIdHex: string | null = null;
   private ownDeviceId: Uint8Array | null = null;
+  private ownUserIdHex: string | null = null;
 
   constructor(vault: VaultClient, transport: WsClient, options: MessagingOptions = {}) {
     this.vault = vault;
@@ -151,6 +286,17 @@ export class MessagingService {
     }
     this.ownDeviceIdHex = identity.deviceIdHex;
     this.ownDeviceId = hexToBytes(identity.deviceIdHex);
+    try {
+      const user = await this.vault.ensureUserIdentity();
+      this.ownUserIdHex = user.userIdHex;
+    } catch {
+      try {
+        const user = await this.vault.getUserIdentityPublic();
+        this.ownUserIdHex = user?.userIdHex ?? null;
+      } catch {
+        this.ownUserIdHex = null;
+      }
+    }
     return { deviceIdHex: identity.deviceIdHex };
   }
 
@@ -158,20 +304,128 @@ export class MessagingService {
     return this.ownDeviceIdHex;
   }
 
+  get ownUserIdHexValue(): string | null {
+    return this.ownUserIdHex;
+  }
+
   async hasSession(peerDeviceIdHex: string): Promise<boolean> {
     const peer = await this.vault.getPeerDevice(peerDeviceIdHex);
     return peer?.hasSession ?? false;
   }
 
+  // --- directory resolution (Prompt 09) ---------------------------------------
+
+  private async loadDirectory(): Promise<DeviceDirectoryView> {
+    try {
+      return await this.vault.getDeviceDirectory();
+    } catch {
+      return { ownUserIdHex: this.ownUserIdHex, hasOwnUserPrivateKey: false, users: [] };
+    }
+  }
+
+  private directoryMap(dir: DeviceDirectoryView): Map<string, FanOutDeviceRef[]> {
+    const map = new Map<string, FanOutDeviceRef[]>();
+    for (const user of dir.users) {
+      map.set(user.userIdHex.toLowerCase(), user.devices.map((d) => ({
+        userIdHex: user.userIdHex,
+        deviceIdHex: d.deviceIdHex,
+        revoked: d.revoked,
+      })));
+    }
+    return map;
+  }
+
+  private resolveUserForDevice(deviceIdHex: string, dir: DeviceDirectoryView): string {
+    const device = deviceIdHex.toLowerCase();
+    for (const user of dir.users) {
+      if (user.devices.some((d) => d.deviceIdHex.toLowerCase() === device)) {
+        return user.userIdHex.toLowerCase();
+      }
+    }
+    return device;
+  }
+
+  private devicesForUser(userIdHex: string, dir: DeviceDirectoryView): string[] {
+    const entry = dir.users.find((u) => u.userIdHex.toLowerCase() === userIdHex.toLowerCase());
+    if (entry === undefined) return [];
+    return entry.devices.filter((d) => !d.revoked).map((d) => d.deviceIdHex.toLowerCase());
+  }
+
+  private ownUserId(dir: DeviceDirectoryView): string | null {
+    return dir.ownUserIdHex?.toLowerCase() ?? this.ownUserIdHex;
+  }
+
+  private ownDeviceIds(dir: DeviceDirectoryView): Set<string> {
+    const own = this.ownUserId(dir);
+    if (own === null) {
+      return this.ownDeviceIdHex !== null ? new Set([this.ownDeviceIdHex.toLowerCase()]) : new Set();
+    }
+    return new Set(this.devicesForUser(own, dir));
+  }
+
+  private async primaryDeviceForUser(
+    userIdHex: string,
+    dir: DeviceDirectoryView,
+    fallbackDeviceHex: string,
+  ): Promise<string> {
+    const contacts = await this.vault.listContacts().catch(() => []);
+    const contact = contacts.find(
+      (c) => this.resolveUserForDevice(c.peerUserId, dir) === userIdHex.toLowerCase(),
+    );
+    if (contact !== undefined) return contact.peerUserId;
+    const devices = this.devicesForUser(userIdHex, dir);
+    return devices[0] ?? fallbackDeviceHex;
+  }
+
+  /**
+   * Deterministic per-recipient frame MsgID: mid XOR recipientDeviceId.
+   * Unique per (mid, recipient) without hashing, and invertible by the
+   * receiver (who knows its own device id) for pre-decrypt dedupe.
+   */
+  private frameIdFor(midHex: string, recipientDeviceIdHex: string): Uint8Array {
+    const mid = hexToBytes(midHex);
+    const device = hexToBytes(recipientDeviceIdHex);
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) {
+      out[i] = (mid[i] ?? 0) ^ (device[i] ?? 0);
+    }
+    return out;
+  }
+
+  private candidateMidForFrame(frameIdHex: string): string | null {
+    if (this.ownDeviceId === null) return null;
+    const frameId = hexToBytes(frameIdHex);
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) {
+      out[i] = (frameId[i] ?? 0) ^ (this.ownDeviceId[i] ?? 0);
+    }
+    return bytesToHex(out);
+  }
+
   /**
    * Ensure a ratchet session exists for `peerDeviceIdHex`. Returns the
    * X3DH bootstrap to embed when this call created the session, else null.
+   * When a directory is available, fetched bundles must match the
+   * certified device keys (bundle substitution fails closed).
    */
-  async ensureSession(peerDeviceIdHex: string): Promise<X3dhBootstrap | null> {
+  async ensureSession(peerDeviceIdHex: string, directory?: DeviceDirectoryView): Promise<X3dhBootstrap | null> {
     if (await this.hasSession(peerDeviceIdHex)) {
       return null;
     }
     const bundle = await this.transport.fetchPreKeyBundle(peerDeviceIdHex);
+    const dir = directory ?? (await this.loadDirectory().catch(() => undefined));
+    if (dir !== undefined) {
+      for (const user of dir.users) {
+        const cert = user.devices.find((d) => d.deviceIdHex.toLowerCase() === peerDeviceIdHex.toLowerCase());
+        if (cert !== undefined && !cert.revoked) {
+          const edOk = cert.ed25519PublicKeyHex.toLowerCase() === bytesToHex(bundle.identityEd25519PubKey);
+          const xOk = cert.x25519PublicKeyHex.toLowerCase() === bytesToHex(bundle.identityX25519PubKey);
+          if (!edOk || !xOk) {
+            throw new Error('messaging: peer bundle does not match certified device keys');
+          }
+        }
+      }
+    }
     const initiated = await this.vault.initiateSession({
       peerDeviceIdHex,
       peerBundle: {
@@ -201,31 +455,84 @@ export class MessagingService {
     };
   }
 
-  /** Send one text message. Persists before encrypting/transmitting. */
-  async sendText(input: SendTextInput): Promise<SendTextResult> {
+  private async requireOwn(): Promise<{ ownDeviceId: Uint8Array; ownHex: string }> {
     if (this.ownDeviceId === null || this.ownDeviceIdHex === null) {
       await this.init();
     }
-    const ownDeviceId = this.ownDeviceId as Uint8Array;
-    const ownHex = this.ownDeviceIdHex as string;
+    return { ownDeviceId: this.ownDeviceId as Uint8Array, ownHex: this.ownDeviceIdHex as string };
+  }
+
+  /** Encrypt+frame+outbox+transmit one inner payload to one device. Throws on failure. */
+  private async sendToDevice(input: {
+    recipientDeviceIdHex: string;
+    isSelfSync: boolean;
+    inner: InnerPayload;
+    midHex: string;
+    conversationId: string;
+    directory: DeviceDirectoryView;
+    ownDeviceId: Uint8Array;
+  }): Promise<boolean> {
+    const bootstrap = await this.ensureSession(input.recipientDeviceIdHex, input.directory);
+    const ratchetEnvelope = await this.vault.encryptMessage(
+      input.recipientDeviceIdHex,
+      utf8Encode(JSON.stringify(input.inner)),
+    );
+    const envelope = buildEnvelope(bootstrap, ratchetEnvelope);
+    const frame = this.transport.buildMsgSendFrame({
+      msgId: this.frameIdFor(input.midHex, input.recipientDeviceIdHex),
+      targetDeviceId: hexToBytes(input.recipientDeviceIdHex),
+      senderDeviceId: input.ownDeviceId,
+      envelope,
+    });
+    await this.vault.enqueueOutbox(`${input.midHex}:${input.recipientDeviceIdHex.toLowerCase()}`, frame, input.conversationId);
+    return this.transport.sendFrameBytes(frame);
+  }
+
+  /** Send one text message (fan-out to the peer user's devices + self-sync). */
+  async sendText(input: SendTextInput): Promise<SendTextResult> {
+    const { ownDeviceId, ownHex } = await this.requireOwn();
     const text = input.text;
     if (text.trim().length === 0) {
       throw new Error('messaging: empty message');
     }
-    const msgId = hexToBytes(input.idHex ?? bytesToHex(this.randomBytes(16)));
-    const idHex = bytesToHex(msgId);
+    const midHex = input.idHex ?? bytesToHex(this.randomBytes(16));
     const createdAt = input.createdAt ?? this.now();
     const conversationId = input.conversationId ?? input.peerDeviceIdHex;
 
+    const directory = await this.loadDirectory();
+    const ownUser = this.ownUserId(directory);
+    const peerUser = this.resolveUserForDevice(input.peerDeviceIdHex, directory);
+    let peerDevices = this.devicesForUser(peerUser, directory);
+    if (peerDevices.length === 0) peerDevices = [input.peerDeviceIdHex.toLowerCase()];
+    const ownDevices = ownUser !== null ? this.devicesForUser(ownUser, directory) : [];
+    const recipients: Array<{ deviceIdHex: string; isSelfSync: boolean }> = [];
+    const seen = new Set<string>();
+    for (const deviceIdHex of peerDevices) {
+      if (deviceIdHex === ownHex.toLowerCase() || seen.has(deviceIdHex)) continue;
+      seen.add(deviceIdHex);
+      recipients.push({ deviceIdHex, isSelfSync: false });
+    }
+    for (const deviceIdHex of ownDevices) {
+      if (deviceIdHex === ownHex.toLowerCase() || seen.has(deviceIdHex)) continue;
+      seen.add(deviceIdHex);
+      recipients.push({ deviceIdHex, isSelfSync: true });
+    }
+
     // 1) Persist `queued` before anything leaves the device.
     await this.vault.putMessage({
-      id: idHex,
+      id: midHex,
       conversationId,
       senderDeviceIdHex: ownHex,
       createdAt,
       status: 'queued',
       kind: 'text',
-      payload: { text },
+      payload: {
+        text,
+        midHex,
+        senderUserIdHex: ownUser ?? peerUser,
+        senderDeviceIdHex: ownHex,
+        peerUserIdHex: peerUser,
+      },
     });
     try {
       await this.vault.upsertConversation({
@@ -241,65 +548,98 @@ export class MessagingService {
       // Preview bookkeeping must not block the send path.
     }
 
-    let frameBytes: Uint8Array;
-    try {
-      // 2) Bootstrap (first message only) + ratchet encrypt in-worker.
-      const bootstrap = await this.ensureSession(input.peerDeviceIdHex);
-      const ratchetEnvelope = await this.vault.encryptMessage(
-        input.peerDeviceIdHex,
-        utf8Encode(text),
-      );
-      // 3) Wrap + frame + encrypted outbox enqueue.
-      const envelope = buildEnvelope(bootstrap, ratchetEnvelope);
-      frameBytes = this.transport.buildMsgSendFrame({
-        msgId,
-        targetDeviceId: hexToBytes(input.peerDeviceIdHex),
-        senderDeviceId: ownDeviceId,
-        envelope,
-      });
-      await this.vault.enqueueOutbox(idHex, frameBytes, conversationId);
-    } catch (error) {
-      await this.vault.updateMessageStatus(idHex, 'failed').catch(() => undefined);
-      throw error;
+    let sentAny = false;
+    let successAny = false;
+    let lastError: unknown = null;
+    for (const recipient of recipients) {
+      try {
+        const inner: InnerPayload = {
+          kind: 'text',
+          text,
+          midHex,
+          ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
+          senderDeviceIdHex: ownHex,
+          peerUserIdHex: peerUser,
+        };
+        const sent = await this.sendToDevice({
+          recipientDeviceIdHex: recipient.deviceIdHex,
+          isSelfSync: recipient.isSelfSync,
+          inner,
+          midHex,
+          conversationId,
+          directory,
+          ownDeviceId,
+        });
+        successAny = true;
+        if (sent) sentAny = true;
+      } catch (error) {
+        lastError = error;
+      }
     }
-
-    // 4) Transmit if connected; the reconnect flush covers the rest.
-    const sent = this.transport.sendFrameBytes(frameBytes);
-    if (sent) {
-      await this.vault.updateMessageStatus(idHex, 'sent').catch(() => undefined);
-      return { idHex, status: 'sent' };
+    if (!successAny) {
+      await this.vault.updateMessageStatus(midHex, 'failed').catch(() => undefined);
+      throw lastError instanceof Error ? lastError : new Error('messaging: send failed');
     }
-    return { idHex, status: 'queued' };
+    if (sentAny) {
+      await this.vault.updateMessageStatus(midHex, 'sent').catch(() => undefined);
+      return { idHex: midHex, status: 'sent' };
+    }
+    return { idHex: midHex, status: 'queued' };
   }
 
   /**
-   * Small-lane media send (Prompt 06): encrypts in-worker under a fresh
-   * per-file key, prefers an open P2P DataChannel, otherwise relays the
-   * frame (offline-safe). Always enqueues the relay frame first-class in
-   * the encrypted outbox so a lost P2P ACK still reconciles on reconnect
-   * (receiver dedupes by MsgID).
+   * Small-lane media send (Prompt 06 + fan-out): per-recipient fresh
+   * per-file keys, P2P fast lane attempted only for the primary peer
+   * device, relay frames enqueued for every recipient (offline-safe,
+   * receiver dedupes by mid).
    */
   async sendMedia(input: SendMediaInput): Promise<SendMediaResult> {
-    if (this.ownDeviceId === null || this.ownDeviceIdHex === null) {
-      await this.init();
-    }
-    const ownDeviceId = this.ownDeviceId as Uint8Array;
-    const ownHex = this.ownDeviceIdHex as string;
+    const { ownDeviceId, ownHex } = await this.requireOwn();
     if (input.data.length > SMALL_MEDIA_MAX_BYTES) {
       throw new Error('messaging: media exceeds the small-lane limit');
     }
-    const msgId = hexToBytes(input.idHex ?? bytesToHex(this.randomBytes(16)));
-    const idHex = bytesToHex(msgId);
+    const midHex = input.idHex ?? bytesToHex(this.randomBytes(16));
     const createdAt = input.createdAt ?? this.now();
     const conversationId = input.conversationId ?? input.peerDeviceIdHex;
     const meta = input.meta;
     const thumbnail = input.thumbnail ?? null;
 
+    const directory = await this.loadDirectory();
+    const ownUser = this.ownUserId(directory);
+    const peerUser = this.resolveUserForDevice(input.peerDeviceIdHex, directory);
+    let peerDevices = this.devicesForUser(peerUser, directory);
+    if (peerDevices.length === 0) peerDevices = [input.peerDeviceIdHex.toLowerCase()];
+    const ownDevices = ownUser !== null ? this.devicesForUser(ownUser, directory) : [];
+    const recipients: Array<{ deviceIdHex: string; isSelfSync: boolean }> = [];
+    const seen = new Set<string>();
+    for (const deviceIdHex of peerDevices) {
+      if (deviceIdHex === ownHex.toLowerCase() || seen.has(deviceIdHex)) continue;
+      seen.add(deviceIdHex);
+      recipients.push({ deviceIdHex, isSelfSync: false });
+    }
+    for (const deviceIdHex of ownDevices) {
+      if (deviceIdHex === ownHex.toLowerCase() || seen.has(deviceIdHex)) continue;
+      seen.add(deviceIdHex);
+      recipients.push({ deviceIdHex, isSelfSync: true });
+    }
+
     const stored = await this.vault.mediaPut(input.data);
     const placeholderHash = thumbnail !== null ? (await this.vault.mediaPut(thumbnail)).hashHex : null;
-    const payload = mediaPayloadFor(meta, stored.hashHex, placeholderHash, input.data.length);
+    const routing: MediaHeaderMeta = {
+      ...meta,
+      ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
+      peerUserIdHex: peerUser,
+      midHex,
+    };
+    const payload = {
+      ...mediaPayloadFor(meta, stored.hashHex, placeholderHash, input.data.length),
+      midHex,
+      senderDeviceIdHex: ownHex,
+      ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
+      peerUserIdHex: peerUser,
+    };
     await this.vault.putMessage({
-      id: idHex,
+      id: midHex,
       conversationId,
       senderDeviceIdHex: ownHex,
       createdAt,
@@ -321,38 +661,310 @@ export class MessagingService {
       // Preview bookkeeping must not block the send path.
     }
 
-    let outer: Uint8Array;
-    let relayFrame: Uint8Array;
-    try {
-      const bootstrap = await this.ensureSession(input.peerDeviceIdHex);
-      const encrypted = await this.vault.encryptMediaMessage(input.peerDeviceIdHex, input.data, meta, thumbnail);
-      const wire = encodeMediaWire(encrypted.headerEnvelope, encrypted.chunks);
-      outer = buildEnvelope(bootstrap, wire, { media: true });
-      relayFrame = this.transport.buildMsgSendFrame({
-        msgId,
-        targetDeviceId: hexToBytes(input.peerDeviceIdHex),
-        senderDeviceId: ownDeviceId,
-        envelope: outer,
-      });
-      await this.vault.enqueueOutbox(idHex, relayFrame, conversationId);
-    } catch (error) {
-      await this.vault.updateMessageStatus(idHex, 'failed').catch(() => undefined);
-      throw error;
-    }
-
-    if (this.p2pMediaLane !== null) {
-      const viaP2p = await this.p2pMediaLane.sendMedia(input.peerDeviceIdHex, msgId, outer).catch(() => false);
-      if (viaP2p) {
-        await this.vault.updateMessageStatus(idHex, 'sent').catch(() => undefined);
-        return { idHex, status: 'sent', mediaHash: stored.hashHex, placeholderHash, mode: 'p2p' };
+    let sentAny = false;
+    let successAny = false;
+    let primaryMode: SendMediaResult['mode'] = 'queued';
+    let lastError: unknown = null;
+    for (const recipient of recipients) {
+      const isPrimary = recipient.deviceIdHex === input.peerDeviceIdHex.toLowerCase();
+      try {
+        const bootstrap = await this.ensureSession(recipient.deviceIdHex, directory);
+        const encrypted = await this.vault.encryptMediaMessage(recipient.deviceIdHex, input.data, routing, thumbnail);
+        const wire = encodeMediaWire(encrypted.headerEnvelope, encrypted.chunks);
+        const outer = buildEnvelope(bootstrap, wire, { media: true });
+        const frame = this.transport.buildMsgSendFrame({
+          msgId: this.frameIdFor(midHex, recipient.deviceIdHex),
+          targetDeviceId: hexToBytes(recipient.deviceIdHex),
+          senderDeviceId: ownDeviceId,
+          envelope: outer,
+        });
+        await this.vault.enqueueOutbox(`${midHex}:${recipient.deviceIdHex}`, frame, conversationId);
+        successAny = true;
+        let viaP2p = false;
+        if (isPrimary && this.p2pMediaLane !== null) {
+          viaP2p = await this.p2pMediaLane.sendMedia(recipient.deviceIdHex, hexToBytes(midHex), outer).catch(() => false);
+        }
+        if (viaP2p) {
+          sentAny = true;
+          if (isPrimary) primaryMode = 'p2p';
+          continue;
+        }
+        if (this.transport.sendFrameBytes(frame)) {
+          sentAny = true;
+          if (isPrimary) primaryMode = 'relay';
+        }
+      } catch (error) {
+        lastError = error;
       }
     }
-    const sent = this.transport.sendFrameBytes(relayFrame);
-    if (sent) {
-      await this.vault.updateMessageStatus(idHex, 'sent').catch(() => undefined);
-      return { idHex, status: 'sent', mediaHash: stored.hashHex, placeholderHash, mode: 'relay' };
+    if (!successAny) {
+      await this.vault.updateMessageStatus(midHex, 'failed').catch(() => undefined);
+      throw lastError instanceof Error ? lastError : new Error('messaging: media send failed');
     }
-    return { idHex, status: 'queued', mediaHash: stored.hashHex, placeholderHash, mode: 'queued' };
+    if (sentAny) {
+      await this.vault.updateMessageStatus(midHex, 'sent').catch(() => undefined);
+      return { idHex: midHex, status: 'sent', mediaHash: stored.hashHex, placeholderHash, mode: primaryMode };
+    }
+    return { idHex: midHex, status: 'queued', mediaHash: stored.hashHex, placeholderHash, mode: 'queued' };
+  }
+
+  // --- groups (Prompt 09) -------------------------------------------------------
+
+  /** Send a group text via client-side fan-out over per-device ratchets. */
+  async sendGroupText(input: SendGroupTextInput): Promise<SendTextResult> {
+    const { ownDeviceId, ownHex } = await this.requireOwn();
+    if (input.text.trim().length === 0) throw new Error('messaging: empty message');
+    const midHex = input.idHex ?? bytesToHex(this.randomBytes(16));
+    const createdAt = input.createdAt ?? this.now();
+    const directory = await this.loadDirectory();
+    const ownUser = this.ownUserId(directory);
+    const plan = buildFanOutPlan(input.meta, this.directoryMap(directory), ownUser ?? '', ownHex);
+    await this.vault.putMessage({
+      id: midHex,
+      conversationId: input.groupIdHex,
+      senderDeviceIdHex: ownHex,
+      createdAt,
+      status: 'queued',
+      kind: 'text',
+      payload: {
+        text: input.text,
+        groupIdHex: input.groupIdHex,
+        epoch: input.meta.epoch,
+        midHex,
+        senderUserIdHex: ownUser ?? ownHex,
+        senderDeviceIdHex: ownHex,
+      },
+    });
+    try {
+      await this.vault.upsertConversation({
+        id: input.groupIdHex,
+        kind: 'group',
+        title: input.title ?? input.meta.name,
+        lastMessagePreview: input.text.slice(0, MAX_PREVIEW_CHARS),
+        unreadCount: 0,
+        updatedAt: createdAt,
+        lastMessageAt: createdAt,
+      });
+    } catch { /* preview bookkeeping only */ }
+
+    let sentAny = false;
+    let successAny = false;
+    let lastError: unknown = null;
+    for (const recipient of plan) {
+      try {
+        const inner: InnerPayload = {
+          kind: 'group-text',
+          groupIdHex: input.groupIdHex,
+          epoch: input.meta.epoch,
+          midHex,
+          senderUserIdHex: ownUser ?? ownHex,
+          senderDeviceIdHex: ownHex,
+          text: input.text,
+        };
+        const sent = await this.sendToDevice({
+          recipientDeviceIdHex: recipient.deviceIdHex,
+          isSelfSync: recipient.isSelfSync,
+          inner,
+          midHex,
+          conversationId: input.groupIdHex,
+          directory,
+          ownDeviceId,
+        });
+        successAny = true;
+        if (sent) sentAny = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (plan.length > 0 && !successAny) {
+      await this.vault.updateMessageStatus(midHex, 'failed').catch(() => undefined);
+      throw lastError instanceof Error ? lastError : new Error('messaging: group send failed');
+    }
+    if (sentAny) {
+      await this.vault.updateMessageStatus(midHex, 'sent').catch(() => undefined);
+      return { idHex: midHex, status: 'sent' };
+    }
+    return { idHex: midHex, status: 'queued' };
+  }
+
+  /** Group small-lane media (image/voice/small file) via fan-out. */
+  async sendGroupMedia(input: SendGroupMediaInput): Promise<SendMediaResult> {
+    const { ownDeviceId, ownHex } = await this.requireOwn();
+    if (input.data.length > SMALL_MEDIA_MAX_BYTES) {
+      throw new Error('messaging: media exceeds the small-lane limit');
+    }
+    const midHex = input.idHex ?? bytesToHex(this.randomBytes(16));
+    const createdAt = input.createdAt ?? this.now();
+    const meta = input.meta;
+    const thumbnail = input.thumbnail ?? null;
+    const directory = await this.loadDirectory();
+    const ownUser = this.ownUserId(directory);
+    const plan = buildFanOutPlan(input.group, this.directoryMap(directory), ownUser ?? '', ownHex);
+
+    const stored = await this.vault.mediaPut(input.data);
+    const placeholderHash = thumbnail !== null ? (await this.vault.mediaPut(thumbnail)).hashHex : null;
+    const routing: MediaHeaderMeta = {
+      ...meta,
+      groupIdHex: input.groupIdHex,
+      ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
+      midHex,
+    };
+    await this.vault.putMessage({
+      id: midHex,
+      conversationId: input.groupIdHex,
+      senderDeviceIdHex: ownHex,
+      createdAt,
+      status: 'queued',
+      kind: meta.kind,
+      payload: {
+        ...mediaPayloadFor(meta, stored.hashHex, placeholderHash, input.data.length),
+        groupIdHex: input.groupIdHex,
+        midHex,
+        senderDeviceIdHex: ownHex,
+        ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
+      },
+    });
+    try {
+      await this.vault.upsertConversation({
+        id: input.groupIdHex,
+        kind: 'group',
+        title: input.title ?? input.group.name,
+        lastMessagePreview: mediaPreview(meta),
+        unreadCount: 0,
+        updatedAt: createdAt,
+        lastMessageAt: createdAt,
+      });
+    } catch { /* preview bookkeeping only */ }
+
+    let sentAny = false;
+    let successAny = false;
+    let lastError: unknown = null;
+    for (const recipient of plan) {
+      try {
+        const bootstrap = await this.ensureSession(recipient.deviceIdHex, directory);
+        const encrypted = await this.vault.encryptMediaMessage(recipient.deviceIdHex, input.data, routing, thumbnail);
+        const wire = encodeMediaWire(encrypted.headerEnvelope, encrypted.chunks);
+        const outer = buildEnvelope(bootstrap, wire, { media: true });
+        const frame = this.transport.buildMsgSendFrame({
+          msgId: this.frameIdFor(midHex, recipient.deviceIdHex),
+          targetDeviceId: hexToBytes(recipient.deviceIdHex),
+          senderDeviceId: ownDeviceId,
+          envelope: outer,
+        });
+        await this.vault.enqueueOutbox(`${midHex}:${recipient.deviceIdHex}`, frame, input.groupIdHex);
+        successAny = true;
+        if (this.transport.sendFrameBytes(frame)) sentAny = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (plan.length > 0 && !successAny) {
+      await this.vault.updateMessageStatus(midHex, 'failed').catch(() => undefined);
+      throw lastError instanceof Error ? lastError : new Error('messaging: group media send failed');
+    }
+    if (sentAny) {
+      await this.vault.updateMessageStatus(midHex, 'sent').catch(() => undefined);
+      return { idHex: midHex, status: 'sent', mediaHash: stored.hashHex, placeholderHash, mode: 'relay' };
+    }
+    return { idHex: midHex, status: 'queued', mediaHash: stored.hashHex, placeholderHash, mode: 'queued' };
+  }
+
+  /** Fan a signed group-metadata control payload to a recipient device set. */
+  private async distributeGroupControl(
+    meta: SignedGroupMetadata,
+    extraUserIdHexes: string[] = [],
+  ): Promise<void> {
+    const { ownDeviceId, ownHex } = await this.requireOwn();
+    const directory = await this.loadDirectory();
+    const ownUser = this.ownUserId(directory) ?? '';
+    const plan = buildFanOutPlan(meta, this.directoryMap(directory), ownUser, ownHex);
+    const targets = new Map<string, boolean>();
+    for (const r of plan) targets.set(r.deviceIdHex.toLowerCase(), r.isSelfSync);
+    for (const userIdHex of extraUserIdHexes) {
+      for (const deviceIdHex of this.devicesForUser(userIdHex, directory)) {
+        if (deviceIdHex !== ownHex.toLowerCase() && !targets.has(deviceIdHex)) {
+          targets.set(deviceIdHex, false);
+        }
+      }
+    }
+    const controlMid = bytesToHex(this.randomBytes(16));
+    for (const [deviceIdHex, isSelfSync] of targets) {
+      try {
+        await this.sendToDevice({
+          recipientDeviceIdHex: deviceIdHex,
+          isSelfSync,
+          inner: { kind: 'group-control', meta },
+          midHex: controlMid,
+          conversationId: meta.groupIdHex,
+          directory,
+          ownDeviceId,
+        });
+      } catch {
+        // Best-effort per recipient; retry happens on membership re-share.
+      }
+    }
+  }
+
+  /** Create a group in the vault (signed by the User master key) + distribute control. */
+  async createGroup(input: {
+    name: string;
+    members: Array<{ userIdHex: string; displayName: string }>;
+  }): Promise<SignedGroupMetadata> {
+    const meta = await this.vault.createGroup(input);
+    await this.distributeGroupControl(meta);
+    return meta;
+  }
+
+  /** Membership change (creator only, enforced in-vault) + control distribution. */
+  async updateGroupMembership(input: {
+    groupIdHex: string;
+    action: 'add' | 'remove';
+    userIdHex: string;
+    displayName?: string;
+  }): Promise<SignedGroupMetadata> {
+    const meta = await this.vault.updateGroupMembership(input);
+    await this.distributeGroupControl(meta, input.action === 'remove' ? [input.userIdHex] : []);
+    return meta;
+  }
+
+  /** Announce own certified devices (+ revocations) to one peer device. */
+  async announceOwnDevicesTo(peerDeviceIdHex: string): Promise<boolean> {
+    const { ownDeviceId, ownHex } = await this.requireOwn();
+    const directory = await this.loadDirectory();
+    const ownUser = this.ownUserId(directory);
+    if (ownUser === null) return false;
+    const entry = directory.users.find((u) => u.userIdHex.toLowerCase() === ownUser);
+    if (entry === undefined) return false;
+    const controlMid = bytesToHex(this.randomBytes(16));
+    try {
+      return await this.sendToDevice({
+        recipientDeviceIdHex: peerDeviceIdHex,
+        isSelfSync: false,
+        inner: {
+          kind: 'device-directory',
+          userIdHex: ownUser,
+          userEd25519PublicKeyHex: entry.userEd25519PublicKeyHex,
+          certificates: entry.devices.map((d) => d.certificate),
+          revocations: entry.revocations,
+        },
+        midHex: controlMid,
+        conversationId: peerDeviceIdHex,
+        directory,
+        ownDeviceId,
+      });
+    } catch {
+      void ownHex;
+      return false;
+    }
+  }
+
+  /** Announce own devices to every given primary peer device; returns sent count. */
+  async announceOwnDevicesToContacts(peerDeviceIdHexes: string[]): Promise<number> {
+    let sent = 0;
+    for (const peer of peerDeviceIdHexes) {
+      if (await this.announceOwnDevicesTo(peer)) sent += 1;
+    }
+    return sent;
   }
 
   /** Ratchet-encrypt arbitrary plaintext into an outer envelope (RTC signaling). */
@@ -407,62 +1019,67 @@ export class MessagingService {
 
   private async persistIncomingMessage(input: {
     idHex: string;
+    conversationId: string;
+    conversationKind: 'direct' | 'group';
     senderHex: string;
+    senderUserIdHex?: string;
     kind: string;
     payload: unknown;
     preview: string;
-    isActive: boolean;
     parsed: ParsedEnvelope;
   }): Promise<void> {
-    const { idHex, senderHex, kind, payload, preview, isActive, parsed } = input;
-    const conversationId = senderHex;
-    const createdAt = this.now();
+    const { idHex, conversationId, conversationKind, senderHex, kind, payload, preview, parsed } = input;
+    const isActive = this.activeConversationChecker?.(conversationId) ?? false;
     await this.vault.putMessage({
       id: idHex,
       conversationId,
       senderDeviceIdHex: senderHex,
-      createdAt,
+      createdAt: this.now(),
       status: 'delivered',
       kind,
       payload,
     });
 
-    // Learn an unknown sender as a contact (short device badge + safety).
-    const contact = await this.vault.getContact(conversationId).catch(() => null);
-    if (contact === null) {
-      const displayName = `dev_${senderHex.slice(0, 4)}…${senderHex.slice(-4)}`;
-      const safety = parsed.x3dh !== null
-        ? await this.vault.safetyNumberFor(bytesToHex(parsed.x3dh.initiatorEd25519PublicKey)).catch(() => null)
-        : null;
-      await this.vault.putContact({
-        peerUserId: conversationId,
-        displayName,
-        ...(safety !== null ? { safetyNumber: safety.digits } : {}),
-      }).catch(() => undefined);
-      if (parsed.x3dh !== null) {
-        await this.vault.upsertPeerDevice({
-          deviceIdHex: senderHex,
-          userId: conversationId,
-          ed25519PubKeyHex: bytesToHex(parsed.x3dh.initiatorEd25519PublicKey),
+    if (conversationKind === 'direct') {
+      // Learn an unknown sender as a contact (short device badge + safety).
+      const contact = await this.vault.getContact(conversationId).catch(() => null);
+      if (contact === null) {
+        const displayName = `dev_${senderHex.slice(0, 4)}…${senderHex.slice(-4)}`;
+        const safety = parsed.x3dh !== null
+          ? await this.vault.safetyNumberFor(bytesToHex(parsed.x3dh.initiatorEd25519PublicKey)).catch(() => null)
+          : null;
+        await this.vault.putContact({
+          peerUserId: conversationId,
+          displayName,
+          ...(safety !== null ? { safetyNumber: safety.digits } : {}),
         }).catch(() => undefined);
+        if (parsed.x3dh !== null) {
+          await this.vault.upsertPeerDevice({
+            deviceIdHex: senderHex,
+            userId: input.senderUserIdHex ?? conversationId,
+            ed25519PubKeyHex: bytesToHex(parsed.x3dh.initiatorEd25519PublicKey),
+          }).catch(() => undefined);
+        }
       }
     }
 
     const existingConv = await this.vault.getConversation(conversationId).catch(() => null);
     await this.vault.upsertConversation({
       id: conversationId,
-      kind: 'direct',
+      kind: conversationKind,
       lastMessagePreview: preview.slice(0, MAX_PREVIEW_CHARS),
       unreadCount: isActive ? 0 : (existingConv?.unreadCount ?? 0) + 1,
-      updatedAt: createdAt,
-      lastMessageAt: createdAt,
+      updatedAt: this.now(),
+      lastMessageAt: this.now(),
     }).catch(() => undefined);
+
+    this.onPersisted?.({ messageIdHex: idHex, conversationIdHex: conversationId, senderDeviceIdHex: senderHex });
   }
 
   private async handleMediaDeliver(
     event: DeliverEvent & { isActiveConversation?: boolean },
     parsed: ParsedEnvelope,
-    idHex: string,
+    frameIdHex: string,
     senderHex: string,
   ): Promise<DeliverResult> {
     let wire: ReturnType<typeof parseMediaWire>;
@@ -488,35 +1105,84 @@ export class MessagingService {
         return 'rejected';
       }
     }
+
+    const routing = decrypted.meta;
+    const rowId = routing.midHex ?? frameIdHex;
+    if ((await this.vault.getMessage(rowId).catch(() => null)) !== null) {
+      return 'delivered'; // cross-path duplicate (P2P + relay)
+    }
+    const directory = await this.loadDirectory();
+    const ownSet = this.ownDeviceIds(directory);
+    const senderIsOwn = ownSet.has(senderHex.toLowerCase());
+    const senderUser = this.resolveUserForDevice(senderHex, directory);
+
+    let conversationId: string;
+    let conversationKind: 'direct' | 'group';
+    let senderDisplay: string | null = null;
+    if (routing.groupIdHex !== undefined) {
+      const meta = await this.vault.getGroup(routing.groupIdHex).catch(() => null);
+      if (meta === null) return 'rejected';
+      const member = meta.members.find((m) => m.userIdHex.toLowerCase() === senderUser);
+      if (member === undefined) return 'delivered'; // removed/stale sender: swallow
+      senderDisplay = member.displayName;
+      conversationId = routing.groupIdHex;
+      conversationKind = 'group';
+    } else if (senderIsOwn && routing.peerUserIdHex !== undefined) {
+      conversationId = await this.primaryDeviceForUser(routing.peerUserIdHex, directory, routing.peerUserIdHex);
+      conversationKind = 'direct';
+    } else {
+      conversationId = await this.primaryDeviceForUser(senderUser, directory, senderHex);
+      conversationKind = 'direct';
+    }
+
     const stored = await this.vault.mediaPut(decrypted.plaintext);
     const placeholderHash = decrypted.thumbnail !== null
       ? (await this.vault.mediaPut(decrypted.thumbnail)).hashHex
       : null;
-    const payload = mediaPayloadFor(decrypted.meta, stored.hashHex, placeholderHash, decrypted.plaintext.length);
+    const payload = {
+      ...mediaPayloadFor(decrypted.meta, stored.hashHex, placeholderHash, decrypted.plaintext.length),
+      midHex: rowId,
+      senderDeviceIdHex: senderHex,
+      senderUserIdHex: senderUser,
+      ...(routing.groupIdHex !== undefined ? { groupIdHex: routing.groupIdHex } : {}),
+      ...(routing.peerUserIdHex !== undefined ? { peerUserIdHex: routing.peerUserIdHex } : {}),
+    };
+    const basePreview = mediaPreview(decrypted.meta);
     await this.persistIncomingMessage({
-      idHex,
+      idHex: rowId,
+      conversationId,
+      conversationKind,
       senderHex,
+      senderUserIdHex: senderUser,
       kind: decrypted.meta.kind,
       payload,
-      preview: mediaPreview(decrypted.meta),
-      isActive: event.isActiveConversation ?? false,
+      preview: conversationKind === 'group' && senderDisplay !== null && !senderIsOwn
+        ? `${senderDisplay}: ${basePreview}`
+        : basePreview,
       parsed,
     });
+    void event;
     return 'delivered';
   }
 
   /**
    * Handle one MSG_DELIVER: decrypt + persist, then report so the
-   * transport can ACK. `isActiveConversation` controls unread counting.
+   * transport can ACK. Resolution of conversation/unread happens here.
    */
   async handleDeliver(event: DeliverEvent & { isActiveConversation?: boolean }): Promise<DeliverResult> {
-    const idHex = bytesToHex(event.msgId);
+    const frameIdHex = bytesToHex(event.msgId);
     const senderHex = bytesToHex(event.senderDeviceId);
 
-    // Duplicate delivery (e.g. outbox re-send after a lost ACK): the
-    // message is already persisted — ACK again without re-decrypting.
-    const existing = await this.vault.getMessage(idHex);
-    if (existing !== null) {
+    // Duplicate delivery on the same frame (lost ACK → outbox resend):
+    // already persisted — ACK again without re-decrypting. The relay
+    // path's per-recipient frame id XORs to the logical mid, which is
+    // the second candidate checked before any decryption.
+    if ((await this.vault.getMessage(frameIdHex).catch(() => null)) !== null) {
+      return 'delivered';
+    }
+    const candidateMid = this.candidateMidForFrame(frameIdHex);
+    if (candidateMid !== null && candidateMid !== frameIdHex &&
+      (await this.vault.getMessage(candidateMid).catch(() => null)) !== null) {
       return 'delivered';
     }
 
@@ -528,7 +1194,7 @@ export class MessagingService {
     }
 
     if (parsed.media) {
-      return this.handleMediaDeliver(event, parsed, idHex, senderHex);
+      return this.handleMediaDeliver(event, parsed, frameIdHex, senderHex);
     }
 
     let plaintext: Uint8Array;
@@ -538,42 +1204,153 @@ export class MessagingService {
       return 'rejected';
     }
 
-    let text: string;
-    try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
-    } catch {
-      return 'rejected';
+    const inner = parseInnerPayload(plaintext);
+    if (inner.kind === 'invalid') return 'rejected';
+
+    if (inner.kind === 'group-control') {
+      // Signature verification runs in the vault worker (putGroup);
+      // an invalid signature throws there and the message is rejected.
+      try {
+        await this.vault.putGroup(inner.meta);
+      } catch {
+        return 'rejected';
+      }
+      return 'delivered';
     }
 
+    if (inner.kind === 'device-directory') {
+      try {
+        await this.vault.importUserDevices({
+          userIdHex: inner.userIdHex,
+          userEd25519PublicKeyHex: inner.userEd25519PublicKeyHex,
+          certificates: inner.certificates,
+          revocations: inner.revocations,
+        });
+      } catch {
+        // Forged/invalid directory update: drop silently (still ACK).
+      }
+      return 'delivered';
+    }
+
+    const directory = await this.loadDirectory();
+    const ownSet = this.ownDeviceIds(directory);
+    const senderIsOwn = ownSet.has(senderHex.toLowerCase());
+    const senderUser = this.resolveUserForDevice(senderHex, directory);
+
+    if (inner.kind === 'group-text') {
+      const meta = await this.vault.getGroup(inner.groupIdHex).catch(() => null);
+      if (meta === null) return 'rejected'; // control must arrive first (same session order)
+      if (inner.epoch > meta.epoch) return 'rejected'; // missed a newer control; redeliver later
+      const member = meta.members.find((m) => m.userIdHex.toLowerCase() === senderUser);
+      if (member === undefined) return 'delivered'; // removed member: swallow, ACK to stop retries
+      if ((await this.vault.getMessage(inner.midHex).catch(() => null)) !== null) {
+        return 'delivered';
+      }
+      await this.persistIncomingMessage({
+        idHex: inner.midHex,
+        conversationId: inner.groupIdHex,
+        conversationKind: 'group',
+        senderHex,
+        senderUserIdHex: senderUser,
+        kind: 'text',
+        payload: {
+          text: inner.text,
+          groupIdHex: inner.groupIdHex,
+          epoch: inner.epoch,
+          midHex: inner.midHex,
+          senderUserIdHex: senderUser,
+          senderDeviceIdHex: senderHex,
+        },
+        preview: senderIsOwn ? inner.text : `${member.displayName}: ${inner.text}`,
+        parsed,
+      });
+      return 'delivered';
+    }
+
+    // 1-to-1 text (new structured or legacy raw).
+    const text = inner.kind === 'text' ? inner.text : inner.text;
+    const rowId = inner.kind === 'text' ? inner.midHex : frameIdHex;
+    if (rowId !== frameIdHex && (await this.vault.getMessage(rowId).catch(() => null)) !== null) {
+      return 'delivered';
+    }
+    let peerUserForPayload: string | undefined;
+    let conversationId: string;
+    if (senderIsOwn && inner.kind === 'text' && inner.peerUserIdHex !== undefined) {
+      peerUserForPayload = inner.peerUserIdHex.toLowerCase();
+      conversationId = await this.primaryDeviceForUser(peerUserForPayload, directory, peerUserForPayload);
+    } else {
+      peerUserForPayload = senderUser;
+      conversationId = await this.primaryDeviceForUser(senderUser, directory, senderHex);
+    }
     await this.persistIncomingMessage({
-      idHex,
+      idHex: rowId,
+      conversationId,
+      conversationKind: 'direct',
       senderHex,
+      senderUserIdHex: senderUser,
       kind: 'text',
-      payload: { text },
+      payload: {
+        text,
+        midHex: rowId,
+        senderUserIdHex: senderUser,
+        senderDeviceIdHex: senderHex,
+        peerUserIdHex: peerUserForPayload,
+      },
       preview: text,
-      isActive: event.isActiveConversation ?? false,
       parsed,
     });
-
     return 'delivered';
   }
 
-  /** Recipient ACK forwarded by the relay: outbox cleanup + status. */
-  async handleAck(ackedMsgId: Uint8Array, status: 'DELIVERED' | 'REJECTED'): Promise<void> {
-    const idHex = bytesToHex(ackedMsgId);
-    await this.vault.removeOutbox(idHex).catch(() => undefined);
-    await this.vault.updateMessageStatus(idHex, status === 'DELIVERED' ? 'delivered' : 'failed')
+  /**
+   * Recipient ACK forwarded by the relay: remove that copy's outbox
+   * entry and flip the logical message. Returns the logical message id
+   * (for UI status updates), or null when no outbox entry matched.
+   * P2P-media ACKs arrive keyed by logical id directly.
+   */
+  async handleAck(ackedMsgId: Uint8Array, status: 'DELIVERED' | 'REJECTED'): Promise<string | null> {
+    const ackedHex = bytesToHex(ackedMsgId);
+    let midHex: string | null = null;
+    try {
+      const outbox = await this.vault.listOutbox();
+      for (const entry of outbox) {
+        let frameMatches = false;
+        try {
+          frameMatches = bytesToHex(decodeFrame(entry.frame).msgId) === ackedHex;
+        } catch { /* not a frame entry */ }
+        const idMatches = entry.id === ackedHex || entry.id.startsWith(`${ackedHex}:`);
+        if (frameMatches || idMatches) {
+          midHex = entry.id.split(':')[0] ?? ackedHex;
+          await this.vault.removeOutbox(entry.id).catch(() => undefined);
+          break;
+        }
+      }
+    } catch { /* fall through to legacy interpretation */ }
+    if (midHex === null) midHex = ackedHex;
+    await this.vault.updateMessageStatus(midHex, status === 'DELIVERED' ? 'delivered' : 'failed')
       .catch(() => undefined);
+    return midHex;
   }
 
   /** Add/refresh a contact from a parsed Contact Card (+ safety number). */
   async addContactFromCard(card: ContactCard, displayNameOverride?: string) {
+    // v2 cards carry the certified device directory for the user: verify
+    // and import it before trusting the primary device for conversations.
+    if (card.version === 2 && card.devices !== undefined && card.userEd25519PublicKeyHex !== undefined) {
+      await this.vault.importUserDevices({
+        userIdHex: card.userId,
+        userEd25519PublicKeyHex: card.userEd25519PublicKeyHex,
+        certificates: card.devices,
+        revocations: [],
+      });
+    }
+    const primaryDeviceHex = card.deviceIdHex;
     const displayName = displayNameOverride?.trim()
       || card.displayName?.trim()
       || `dev_${card.deviceIdHex.slice(0, 4)}…${card.deviceIdHex.slice(-4)}`;
     const safety = await this.vault.safetyNumberFor(card.ed25519PublicKeyHex);
     const contact = await this.vault.putContact({
-      peerUserId: card.userId,
+      peerUserId: primaryDeviceHex,
       displayName,
       safetyNumber: safety.digits,
     });

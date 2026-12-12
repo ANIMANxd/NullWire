@@ -36,6 +36,7 @@ import (
 	"nullwire/server/internal/hub"
 	"nullwire/server/internal/mailbox"
 	"nullwire/server/internal/protocol"
+	"nullwire/server/internal/push"
 	"nullwire/server/internal/turn"
 )
 
@@ -67,7 +68,11 @@ type Config struct {
 	// TurnProvider supplies ICE servers for RTC_CONFIG replies. Nil means
 	// STUN-only defaults (free public STUN, no TURN credentials).
 	TurnProvider turn.Provider
-	Logger       *log.Logger // nil = discard
+	// Push is the RAM-only VAPID wake dispatcher (Prompt 08). Nil (or a
+	// disabled dispatcher) means PUSH_REGISTER frames are validated and
+	// dropped, and offline queueing sends no wake-ups.
+	Push   *push.Dispatcher
+	Logger *log.Logger // nil = discard
 }
 
 // Server is the relay HTTP/WebSocket server. Construct with New; serve
@@ -80,6 +85,7 @@ type Server struct {
 	prekeys   *hub.PreKeyStore
 	mailbox   *mailbox.Mailbox
 	turns     turn.Provider
+	push      *push.Dispatcher
 	ackRoutes *ackRouteCache
 	mux       *http.ServeMux
 	logger    *log.Logger
@@ -123,6 +129,7 @@ func New(cfg Config, verifier *auth.Verifier, registry *hub.Registry, prekeys *h
 		prekeys:   prekeys,
 		mailbox:   mb,
 		turns:     turnProvider,
+		push:      cfg.Push,
 		ackRoutes: newAckRouteCache(defaultMaxAckRoutes),
 		logger:    logger,
 		now:       time.Now,
@@ -214,6 +221,9 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.mailbox.StartSweeper(sweepCtx)
 	// Zero the mailbox on every exit path (graceful shutdown included).
 	defer s.mailbox.Close()
+	if s.push != nil {
+		defer s.push.Close() // wipe RAM subscriptions on every exit too
+	}
 
 	srv := &http.Server{
 		Handler:  s.mux,
@@ -270,6 +280,11 @@ func (s *Server) staticHandler() http.Handler {
 		if name != "" {
 			if f, err := fsys.Open(name); err == nil {
 				_ = f.Close()
+				if path.Ext(clean) == ".webmanifest" {
+					// Go's mime table sniffs this as text/plain; browsers
+					// require the manifest MIME type for installability.
+					w.Header().Set("Content-Type", "application/manifest+json")
+				}
 				fileServer.ServeHTTP(w, r)
 				return
 			}

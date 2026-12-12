@@ -22,16 +22,20 @@
  *   ‖ width u32 ‖ height u32 ‖ durationMs u32
  *   ‖ peaksCount u16 ‖ peaks (u8 each, 0..255 scaled)
  *   ‖ thumbnailLen u32 ‖ thumbnail bytes (0 = none)
+ *   [v2 routing, Prompt 09] flags u8 (bit0 groupId, bit1 senderUserId,
+ *     bit2 peerUserId) ‖ present 16-byte ids in that order ‖ mid(16, 0 = none)
+ * Decoders accept v1 (no routing trailer) and v2.
  */
 
-import { assertLength, concatBytes, utf8Encode } from '../crypto/bytes';
+import { assertLength, bytesToHex, concatBytes, hexToBytes, utf8Encode } from '../crypto/bytes';
 
 export type MediaKindName = 'image' | 'voice' | 'file';
 
 const KIND_TO_BYTE: Record<MediaKindName, number> = { image: 1, voice: 2, file: 3 };
 const BYTE_TO_KIND: Record<number, MediaKindName> = { 1: 'image', 2: 'voice', 3: 'file' };
 const MAGIC = utf8Encode('NWMD');
-export const MEDIA_HEADER_VERSION = 1;
+export const MEDIA_HEADER_VERSION = 2;
+const MEDIA_HEADER_VERSION_1 = 1;
 export const MAX_PEAKS = 2048;
 
 export interface MediaHeaderMeta {
@@ -43,6 +47,23 @@ export interface MediaHeaderMeta {
   durationMs: number;
   /** Voice waveform amplitudes, 0..1 floats (stored scaled to u8). */
   peaks: number[];
+  /** Prompt 09 routing (fan-out/group/self-sync attribution), hex ids. */
+  groupIdHex?: string;
+  senderUserIdHex?: string;
+  peerUserIdHex?: string;
+  midHex?: string;
+}
+
+function routingIdBytes(value: string | undefined, field: string): Uint8Array | null {
+  if (value === undefined) return null;
+  let bytes: Uint8Array;
+  try {
+    bytes = hexToBytes(value);
+  } catch {
+    throw new Error(`media header: invalid ${field}`);
+  }
+  assertLength(bytes, 16, field);
+  return bytes;
 }
 
 export interface MediaHeader extends MediaHeaderMeta {
@@ -138,6 +159,20 @@ export function encodeMediaHeader(header: MediaHeader): Uint8Array {
   const thumb = header.thumbnail ?? new Uint8Array(0);
   w.u32(thumb.length);
   if (thumb.length > 0) w.bytes(thumb);
+  // v2 routing trailer (Prompt 09).
+  const groupId = routingIdBytes(header.groupIdHex, 'groupId');
+  const senderUserId = routingIdBytes(header.senderUserIdHex, 'senderUserId');
+  const peerUserId = routingIdBytes(header.peerUserIdHex, 'peerUserId');
+  const mid = routingIdBytes(header.midHex, 'mid');
+  let flags = 0;
+  if (groupId !== null) flags |= 0x01;
+  if (senderUserId !== null) flags |= 0x02;
+  if (peerUserId !== null) flags |= 0x04;
+  w.u8(flags);
+  if (groupId !== null) w.bytes(groupId);
+  if (senderUserId !== null) w.bytes(senderUserId);
+  if (peerUserId !== null) w.bytes(peerUserId);
+  w.bytes(mid ?? new Uint8Array(16));
   return w.done();
 }
 
@@ -148,7 +183,7 @@ export function decodeMediaHeader(bytes: Uint8Array): MediaHeader {
     throw new Error('media header: bad magic');
   }
   const version = r.u8();
-  if (version !== MEDIA_HEADER_VERSION) {
+  if (version !== MEDIA_HEADER_VERSION_1 && version !== MEDIA_HEADER_VERSION) {
     throw new Error('media header: unsupported version');
   }
   const kindByte = r.u8();
@@ -173,8 +208,18 @@ export function decodeMediaHeader(bytes: Uint8Array): MediaHeader {
   const peaks = Array.from(r.take(peaksCount), (b) => b / 255);
   const thumbLen = r.u32();
   const thumbnail = thumbLen > 0 ? r.take(thumbLen) : null;
+  const routing: Pick<MediaHeaderMeta, 'groupIdHex' | 'senderUserIdHex' | 'peerUserIdHex' | 'midHex'> = {};
+  if (version === MEDIA_HEADER_VERSION) {
+    const flags = r.u8();
+    if ((flags & ~0x07) !== 0) throw new Error('media header: invalid routing flags');
+    if ((flags & 0x01) !== 0) routing.groupIdHex = bytesToHex(r.take(16));
+    if ((flags & 0x02) !== 0) routing.senderUserIdHex = bytesToHex(r.take(16));
+    if ((flags & 0x04) !== 0) routing.peerUserIdHex = bytesToHex(r.take(16));
+    const mid = r.take(16);
+    if (!mid.every((b) => b === 0)) routing.midHex = bytesToHex(mid);
+  }
   r.finish();
-  return { kind, filename, contentType, width, height, durationMs, peaks, fileId, key, contentHash, totalSize, chunkCount, thumbnail };
+  return { kind, filename, contentType, width, height, durationMs, peaks, ...routing, fileId, key, contentHash, totalSize, chunkCount, thumbnail };
 }
 
 // --- media wire ---------------------------------------------------------------

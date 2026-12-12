@@ -7,7 +7,7 @@ import type { WsSocketLike } from '../../transport/wsClient';
 import { VaultClient, type VaultPort } from '../../workers/vaultClient';
 import { VaultService } from '../../workers/vaultService';
 import { ChatStore } from '../chatStore.svelte';
-import { encodeContactCard } from '../contactCard';
+import { encodeContactCard, parseContactCard } from '../contactCard';
 
 /** Direct VaultService port (no real Worker needed in Node tests). */
 class ServicePort implements VaultPort {
@@ -85,10 +85,16 @@ describe('ChatStore onboarding + pagination', () => {
     expect(socketUrls).toContain('ws://127.0.0.1:9999/ws');
     expect((await client.getContact(store.own?.deviceIdHex as string))?.displayName).toBe('Alice');
 
-    // Contact card for self carries identity pubkeys + name.
+    // Contact card for self is a v2 multi-device card (Prompt 09) carrying
+    // the user identity + certified device list + name.
     const ownCard = store.ownContactCard();
-    expect(ownCard).toContain(store.own?.deviceIdHex as string);
-    expect(ownCard).toContain(store.own?.ed25519PublicKeyHex as string);
+    const parsedCard = parseContactCard(ownCard);
+    expect(parsedCard.version).toBe(2);
+    expect(parsedCard.deviceIdHex).toBe(store.own?.deviceIdHex as string);
+    expect(parsedCard.ed25519PublicKeyHex).toBe(store.own?.ed25519PublicKeyHex as string);
+    expect(parsedCard.userId).toBe(store.ownUserIdHex as string);
+    expect(parsedCard.devices?.some((d) => d.deviceIdHex === store.own?.deviceIdHex)).toBe(true);
+    expect(parsedCard.displayName).toBe('Alice');
 
     store.close();
     await service.close();

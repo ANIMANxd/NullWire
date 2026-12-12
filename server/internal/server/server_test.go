@@ -315,7 +315,22 @@ func TestStaticSPAFallback(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "asset.txt"), []byte("asset-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.webmanifest"), []byte(`{"name":"NullWire"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	h := newHarness(t, func(c *server.Config) { c.StaticDir = dir }, nil, nil)
+
+	// The webmanifest must carry the manifest MIME type, not Go's
+	// sniffed text/plain (browsers require it to install the PWA).
+	resp, err := http.Get(h.ts.URL + "/manifest.webmanifest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := resp.Header.Get("Content-Type")
+	resp.Body.Close()
+	if ct != "application/manifest+json" {
+		t.Fatalf("manifest Content-Type = %q, want application/manifest+json", ct)
+	}
 
 	for path, want := range map[string]string{
 		"/":                "<html>spa-root</html>",
@@ -333,7 +348,7 @@ func TestStaticSPAFallback(t *testing.T) {
 		}
 	}
 	// Missing asset-like path 404s; /healthz still wins over the fallback.
-	resp, err := http.Get(h.ts.URL + "/missing.css")
+	resp, err = http.Get(h.ts.URL + "/missing.css")
 	if err != nil {
 		t.Fatal(err)
 	}

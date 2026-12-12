@@ -7,6 +7,7 @@ import {
   encodeAuthChallengePayload,
   encodeAuthOkPayload,
   encodeFrame,
+  decodePushRegisterPayload,
   encodeMsgDeliverPayload,
   encodePingPayload,
   encodePongPayload,
@@ -172,6 +173,62 @@ describe('WsClient auth + prekey upload + outbox flush', () => {
     const auth = socket.sentFrames().find((f) => f.type === FrameType.AuthResponse);
     expect(auth?.payload.length).toBe(144);
     expect(bytesToHex(auth?.payload ?? new Uint8Array(0))).toContain('77'.repeat(32));
+    client.close();
+  });
+});
+
+describe('WsClient PUSH_REGISTER on AUTH_OK', () => {
+  const pushPayload = {
+    endpoint: 'https://push.example.test/sub/wsclient',
+    p256dh: (() => {
+      const b = new Uint8Array(65).fill(9);
+      b[0] = 0x04;
+      return b;
+    })(),
+    auth: new Uint8Array(16).fill(3),
+  };
+
+  it('sends PUSH_REGISTER after AUTH_OK when a subscription exists', async () => {
+    const socket = new FakeSocket();
+    const client = makeClient(fakeVault(), socket, {
+      getPushSubscription: async () => pushPayload,
+    });
+    await connectAuthed(client, socket);
+    const frame = socket.sentFrames().find((f) => f.type === FrameType.PushRegister);
+    expect(frame).toBeDefined();
+    expect(frame?.targetDeviceId).toEqual(new Uint8Array(16));
+    const decoded = decodePushRegisterPayload(frame?.payload ?? new Uint8Array(0));
+    expect(decoded.endpoint).toBe(pushPayload.endpoint);
+    expect(decoded.p256dh).toHaveLength(65);
+    expect(decoded.auth).toHaveLength(16);
+    client.close();
+  });
+
+  it('skips PUSH_REGISTER silently when there is no subscription or the getter fails', async () => {
+    for (const getter of [
+      async () => null,
+      async () => {
+        throw new Error('service worker unavailable');
+      },
+    ]) {
+      const socket = new FakeSocket();
+      const client = makeClient(fakeVault(), socket, { getPushSubscription: getter });
+      await connectAuthed(client, socket);
+      expect(socket.sentFrames().some((f) => f.type === FrameType.PushRegister)).toBe(false);
+      expect(client.state).toBe('connected'); // auth flow undisturbed
+      client.close();
+    }
+  });
+
+  it('registerCurrentPushSubscription sends on demand (Settings toggle path)', async () => {
+    const socket = new FakeSocket();
+    const client = makeClient(fakeVault(), socket, {
+      getPushSubscription: async () => pushPayload,
+    });
+    await connectAuthed(client, socket);
+    socket.sent.length = 0;
+    await expect(client.registerCurrentPushSubscription()).resolves.toBe(true);
+    expect(socket.sentFrames().some((f) => f.type === FrameType.PushRegister)).toBe(true);
     client.close();
   });
 });

@@ -33,6 +33,8 @@ export const DOMAIN_ONE_TIME_PREKEY_SEED_PREFIX = 'NullWire-v1-OneTimePreKeySeed
 export const DOMAIN_ONE_TIME_PREKEY_ID_PREFIX = 'NullWire-v1-OneTimePreKeyID:';
 export const DOMAIN_MEDIA_CHUNK = 'NullWire-v1-MediaChunk';
 export const DOMAIN_SESSION_STATE = 'NullWire-v1-SessionState';
+export const DOMAIN_USER_SEED = 'NullWire-v1-UserSeed';
+export const DOMAIN_LINK_TRANSFER = 'NullWire-v1-LinkTransfer';
 
 /** Maximum HKDF output length (255 blocks × 32 bytes, RFC 5869). */
 export const HKDF_MAX_LEN = 255 * 32;

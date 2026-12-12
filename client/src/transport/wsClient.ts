@@ -7,7 +7,9 @@
  *    inside the vault worker via {@link VaultTransport.signAuthChallenge};
  *    the private key never reaches this (main) thread
  *  - on every AUTH_OK: upload a fresh PREKEY_UPLOAD (worker replenishes
- *    one-time prekeys below 10 first), then flush the encrypted outbox —
+ *    one-time prekeys below 10 first), re-register the browser push
+ *    subscription via PUSH_REGISTER (RAM-only server-side), then flush
+ *    the encrypted outbox —
  *    entries are only removed when the recipient's forwarded MSG_ACK
  *    arrives, so a crash mid-delivery re-sends the same MsgID (the relay
  *    dedupes mailbox entries and the receiver dedupes by MsgID)
@@ -44,12 +46,14 @@ import {
   encodePingPayload,
   encodePongPayload,
   encodePreKeyUploadPayload,
+  encodePushRegisterPayload,
   encodeRtcConfigRequestPayload,
   encodeRtcSignalPayload,
   MsgAckStatus,
   RtcSignalSubtype,
   type Frame,
   type PreKeyPayload,
+  type PushRegisterPayload,
   type RtcConfigPayload,
 } from '../protocol';
 import type { PublicIdentityBundle } from '../workers/vaultService';
@@ -151,6 +155,13 @@ export interface WsClientOptions {
   url: string;
   vault: VaultTransport;
   inviteTokenHex?: string | null;
+  /**
+   * Current browser push subscription (Prompt 08), if any. Invoked after
+   * every AUTH_OK: when it resolves to a payload, a PUSH_REGISTER frame is
+   * sent so the relay's RAM registry is refreshed on every (re)connect.
+   * Must never prompt for permission. Null/throw → no frame is sent.
+   */
+  getPushSubscription?: () => Promise<PushRegisterPayload | null>;
   socketFactory?: (url: string) => WsSocketLike;
   randomBytes?: (n: number) => Uint8Array;
   random?: () => number;
@@ -191,6 +202,7 @@ export class WsClient {
   private readonly random: () => number;
   private readonly now: () => number;
   private readonly heartbeatMs: number;
+  private readonly getPushSubscription: WsClientOptions['getPushSubscription'];
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly fetchTimeoutMs: number;
@@ -216,6 +228,7 @@ export class WsClient {
     this.random = options.random ?? Math.random;
     this.now = options.now ?? (() => Date.now());
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+    this.getPushSubscription = options.getPushSubscription;
     this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
     this.fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
@@ -357,6 +370,43 @@ export class WsClient {
     try {
       this.socket.send(bytes);
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Fetch the current browser push subscription (if the getter was
+   * provided) and send it as PUSH_REGISTER. Called on every AUTH_OK so
+   * the relay's RAM-only registry survives reconnects, and by the
+   * Settings toggle right after enabling notifications. Best-effort:
+   * any failure (unsupported browser, no subscription, invalid keys,
+   * offline) resolves false and never disturbs the connection.
+   */
+  async registerCurrentPushSubscription(): Promise<boolean> {
+    if (this.getPushSubscription === undefined) return false;
+    try {
+      // Bounded wait: this runs inside AUTH_OK handling, so a getter
+      // stuck on `serviceWorker.ready` (no SW registered, e.g. in dev)
+      // must never stall the outbox flush behind it.
+      const getter = this.getPushSubscription;
+      const handled = Promise.resolve()
+        .then(() => getter())
+        .catch(() => null);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 2_500);
+      });
+      const payload = await Promise.race([handled, timeout]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+      if (payload === null) return false;
+      const frame = this.makeFrame(
+        FrameType.PushRegister,
+        ZERO_DEVICE_ID,
+        encodePushRegisterPayload(payload),
+      );
+      return this.sendFrameBytes(frame);
     } catch {
       return false;
     }
@@ -793,6 +843,10 @@ export class WsClient {
     } catch {
       this.onTransportError?.('prekey upload failed');
     }
+    // Re-register the browser push subscription on every authentication
+    // (the relay keeps subscriptions in RAM only, so a restart — or this
+    // reconnect — is when they are refreshed). Never prompts.
+    await this.registerCurrentPushSubscription();
     // Flush the encrypted outbox (frames stay queued until ACK).
     try {
       const outbox = await this.vault.listOutbox();

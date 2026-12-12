@@ -7,11 +7,12 @@
   interface Props {
     store: ChatStore;
     onAddFriend: () => void;
+    onCreateGroup: () => void;
     onOpenSettings: () => void;
     onTab: (tab: 'calls' | 'vault') => void;
   }
 
-  let { store, onAddFriend, onOpenSettings, onTab }: Props = $props();
+  let { store, onAddFriend, onCreateGroup, onOpenSettings, onTab }: Props = $props();
 
   let query = $state('');
 
@@ -40,6 +41,14 @@
         />
       </div>
       <div class="flex shrink-0 items-center gap-sm">
+        <button
+          type="button"
+          aria-label="Create group"
+          onclick={onCreateGroup}
+          class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card focus-visible:outline-2 focus-visible:outline-primary active:scale-95"
+        >
+          <Icon name="users" size={18} />
+        </button>
         <button
           type="button"
           aria-label="Add friend or scan QR code"
@@ -118,7 +127,9 @@
                 <span class="flex items-center justify-between gap-sm">
                   <span class="flex min-w-0 items-center gap-xs">
                     <span class="truncate font-title text-title-md text-on-surface">{conv.title}</span>
-                    {#if conv.verified}
+                    {#if conv.kind === 'group'}
+                      <Icon name="users" size={15} class="shrink-0 text-on-surface-muted" />
+                    {:else if conv.verified}
                       <Icon name="shield-check" size={15} filled class="shrink-0 text-primary" />
                     {/if}
                   </span>

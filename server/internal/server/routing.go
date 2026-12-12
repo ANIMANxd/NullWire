@@ -271,12 +271,16 @@ func (s *Server) dispatch(conn *wsConn, f *protocol.Frame) error {
 	case protocol.FrameTypeRTCConfig:
 		return s.handleRTCConfig(conn, f)
 	case protocol.FrameTypePushRegister:
-		if _, err := protocol.DecodePushRegisterPayload(f.Payload); err != nil {
+		p, err := protocol.DecodePushRegisterPayload(f.Payload)
+		if err != nil {
 			return s.fatalMalformed(conn, f.MsgID)
 		}
-		// Subscription storage/dispatch arrives with the push package
-		// (Prompt 08). The payload is strictly validated above; nothing
-		// is persisted (subscriptions are RAM-only by invariant).
+		// RAM-only subscription for the authenticated device (clients
+		// re-register on every WS auth: a relay restart forgets them).
+		// A nil/disabled dispatcher validates-and-drops, as before.
+		if s.push != nil {
+			s.push.Register(conn.deviceID, p)
+		}
 		return nil
 	default:
 		// Server→client types (AUTH_CHALLENGE/AUTH_OK/PREKEY_BUNDLE/
@@ -339,7 +343,13 @@ func (s *Server) handleMsgSend(conn *wsConn, f *protocol.Frame) error {
 	// Offline (or slow consumer): queue in RAM only. Enqueue reports
 	// false only for a duplicate MsgID (retry) or a closed mailbox, in
 	// which case there is nothing further to do.
-	s.mailbox.Enqueue(f.TargetDeviceID, f.MsgID, enc)
+	if s.mailbox.Enqueue(f.TargetDeviceID, f.MsgID, enc) && s.push != nil {
+		// Metadata-free wake-up for the disconnected device. Debounced
+		// inside the push package (max one per cooldown per device)
+		// and fired on a goroutine, so it never stalls this read loop;
+		// the payload is always the fixed {"t":"wake"}.
+		s.push.Wake(f.TargetDeviceID)
+	}
 	return nil
 }
 
