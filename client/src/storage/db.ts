@@ -346,10 +346,24 @@ export class VaultDatabase {
    * with {@link VaultUnlockError}.
    */
   static async open(options: VaultDatabaseOptions): Promise<VaultDatabase> {
-    const backend = await resolveBackend(options.backend);
-    const db = new VaultDatabase(options, backend);
-    await db.initialize();
-    return db;
+    // Retry briefly when another instance (usually the previous page's
+    // still-terminating worker after a reload) momentarily holds the
+    // vault lock / OPFS access handle. A genuinely open second tab
+    // still fails cleanly with VaultLockError after the retries.
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        const backend = await resolveBackend(options.backend);
+        const db = new VaultDatabase(options, backend);
+        await db.initialize();
+        return db;
+      } catch (error) {
+        lastError = error;
+        if (!(error instanceof VaultLockError) || attempt === 4) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+    throw lastError;
   }
 
   private async initialize(): Promise<void> {

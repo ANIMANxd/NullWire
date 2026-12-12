@@ -279,4 +279,23 @@ describe('single-tab lock coordination', () => {
     const db2 = await VaultDatabase.open({ masterKey: MASTER_KEY, backend, lockManager: locks });
     await db2.close();
   });
+
+  it('transient lock contention (previous page still dying) retries and then opens', async () => {
+    const backend = new MemoryBackend();
+    const inner = new FakeLockManager();
+    let calls = 0;
+    const flaky: LockManagerLike = {
+      request(name, options, callback) {
+        calls += 1;
+        if (calls <= 2) {
+          // Simulate the previous instance still holding the lock briefly.
+          return callback(null);
+        }
+        return inner.request(name, options, callback);
+      },
+    };
+    const db = await VaultDatabase.open({ masterKey: MASTER_KEY, backend, lockManager: flaky });
+    expect(calls).toBeGreaterThan(2);
+    await db.close();
+  });
 });

@@ -463,9 +463,12 @@ export class ChatStore {
       } else {
         this.phase = 'onboarding';
       }
-    } catch {
+    } catch (e) {
       this.phase = 'error';
-      this.errorMessage = 'Could not unlock the local vault. Reload to try again.';
+      this.errorMessage =
+        e instanceof Error && /already open in another tab/i.test(e.message)
+          ? 'NullWire is already open in another tab or window on this device. Close the other one, then reload this page.'
+          : 'Could not unlock the local vault. Reload to try again.';
     }
   }
 
