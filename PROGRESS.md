@@ -87,3 +87,39 @@ Toolchain: go1.27.2 (module directive `go 1.23`).
 - Prompt 08: `server/internal/push` — store `PUSH_REGISTER` subscriptions in RAM and dispatch metadata-free VAPID wakes; currently validated and acknowledged by silence.
 - Prompt 07: `server/internal/turn` (optional embedded TURN).
 - Documented trade-off: online-path frames sitting in a disconnecting peer's outbound queue are dropped with that connection (per Prompt 02's "online delivery without touching mailbox"); clients keep their own outbox until recipient ACK semantics cover the mailbox path. Deployments behind Cloudflare Tunnel should set `TrustProxy` (or accept per-tunnel-IP handshake limiting).
+
+## Milestone 3 — Prompt 03: Client E2EE Crypto Engine (libsodium Worker: Identity, X3DH & Double Ratchet)
+
+**Date:** 2026-12-12 · **Status:** Complete. All verification commands pass.
+
+### What was implemented
+
+New pure-TS crypto core in `client/src/crypto/` (only import is `libsodium-wrappers-sumo` 0.8.4; zero DOM/UI/storage imports — grep-audited: no `console.*`, `document`, `window`, `localStorage`, IndexedDB anywhere in the package). Every entry point awaits a cached `initSodium()` (the wrappers' `ready` promise) so the same modules run in the vault Web Worker (Prompt 04) and in Vitest/Node.
+
+- **`identity.ts`** — per-device Ed25519 identity + paired X25519 identity (random scalar + `crypto_scalarmult_base`, the construction libsodium clamps internally), random 16B DeviceID, signed prekey (X25519 pair + Ed25519 signature over its 32B public key, verifiable via `verifySignedPreKey`), and 32 one-time prekeys (16B keyId + X25519 pair). `identityFromSeed(masterSeed, deviceId)` deterministically rebuilds an identity via HKDF domain-separated sub-seeds (for backup restore/tests). **`safetyNumber(A, B)`**: sorted pair → iterated BLAKE2b-512 (5 rounds) → 12×5-digit groups (60 digits, `formatted` space-separated) + QR payload `nullwire://safety/v1/<hexA>/<hexB>/<digits>` (sorted order); symmetric by construction.
+- **`kdf.ts`** — RFC 5869 HKDF-SHA256 over libsodium HMAC-SHA256 with explicit domain constants (`NullWire-v1-X3DH`, `-RootRatchet`, `-ChainRatchet`, `-Backup`, `-Vault`, media/session/seed domains). One nuance: libsodium's HMAC requires a 32B key while RFC salts are arbitrary length, so the extract step normalizes the salt per HMAC key rules (zero-pad ≤32B — the case for all internal 32B/zero salts, direct libsodium path; SHA-256-hash >64B; textbook HMAC over `crypto_hash_sha256` for 33–64B). **`deriveBackupKey`/`deriveVaultKey`**: Argon2id (`crypto_pwhash`, interactive limits ≈150 ms on this machine) + domain-separated HKDF squeeze, so backup ≠ vault for identical passphrase+salt. `memzero` zero-fill helper (used for consumed DH outputs, chain/message keys, padded material).
+- **`aead.ts`** — XChaCha20-Poly1305-IETF `seal` (fresh random 24B nonce) / `open`, plus `sealWithNonce` for chunk construction. AD is a mandatory parameter on every operation; failures throw one generic `aead: decryption failed`. (libsodium-wrappers 0.8.4 signature note: encrypt/decrypt take a leading `secret_nonce` argument — always passed `null` here.)
+- **`x3dh.ts`** — Signal X3DH: initiator verifies the bundle's signed-prekey signature, generates an ephemeral key, computes DH1–DH3 (+DH4 with OPK); responder recomputes from ephemeral pub + initiator identity X pub + SPK/OPK privates (OPK located by keyId; unknown id throws). SK = HKDF over `0xFF³²‖DH1‖DH2‖DH3[‖DH4]`, info `NullWire-v1-X3DH`. Works with and without one-time prekeys.
+- **`ratchet.ts`** — Double Ratchet with HKDF root step (salt = prior root, IKM = DH output) and chain step (IKM = chain key), both domain-separated; envelope = header(40B: DH pub ‖ PN u32BE ‖ N u32BE) ‖ nonce ‖ ciphertext, AEAD AD = header ‖ senderDeviceId ‖ recipientDeviceId. Initiator seeds from X3DH ephemeral + peer SPK; responder derives its receiving chain and performs the lazy first-send DH step only after the first successful receive (`awaitingFirstMessage` guard — sending earlier would desynchronise roots). Bounded skipped-key map (max 256, oldest evicted + zeroed; oversized gaps and stale/replayed headers rejected without unbounded derivation or state advance). Versioned binary `serializeSession`/`deserializeSession` (strict bounds) plus `serializeSessionEncrypted`/`deserializeSessionEncrypted` (storage-key sealed, domain AD) — plaintext serialization is documented MUST-encrypt-before-storage.
+- **`mediaCrypto.ts`** — per-file random 32B key + 16B fileId, BLAKE2b-256 content hash, 64 KiB chunks; each chunk AEAD-AD binds domain ‖ fileId ‖ index ‖ count ‖ contentHash (reorder/truncate/splice/tamper all fail). Buffered `encryptMedia`/`decryptMedia` (hash-verified release) plus per-chunk primitives for Prompt 06 streaming.
+- Supporting: `sodium.ts` (init singleton), `bytes.ts` (pure concat/hex/compare/u32 helpers), `index.ts` (barrel). Removed `src/crypto/.gitkeep`.
+
+### Files touched
+
+New: `client/src/crypto/{sodium,bytes,kdf,aead,identity,x3dh,ratchet,mediaCrypto,index}.ts`, `client/src/crypto/__tests__/{identity,kdf-aead,x3dh,ratchet,mediaCrypto}.test.ts`. Modified: `client/package.json` + `client/pnpm-lock.yaml` (+`libsodium-wrappers-sumo@0.8.4`), `PROGRESS.md` (this section).
+
+### Verification (actually run)
+
+Toolchain: node v24.12.0, pnpm 12.5.1.
+
+- **`cd client && pnpm typecheck`** → **PASS** (svelte-check, strict TS, 0 errors/0 warnings).
+- **`cd client && pnpm test`** → **PASS**, 102/102 tests (61 protocol + 41 new crypto). Mandatory coverage: X3DH identical secrets with and without OPK (+ forged-signature and unknown-OPK rejection); 120-message bidirectional conversation; exact out-of-order sequence #5,#2,#0,#4,#1,#3 plus late delivery across a DH turn change; replay rejection (in-order and skipped-key paths); tamper detection (ciphertext bit flip — with next-message recovery, header DH + header-count flips, nonce flip, AD device-ID mismatch); serialization → reload → continued ratcheting (plain and encrypted, incl. skipped keys surviving reload, wrong storage key rejected); safety-number symmetry `safetyNumber(A,B) === safetyNumber(B,A)` + format/QR-payload structure. HKDF is pinned to RFC 5869 Test Case 1 (expected OKM cross-checked with an independent Python `hmac`/`hashlib` computation after my first recalled vector proved to belong to a different case).
+- **`pnpm build`** (extra, not required this prompt) → PASS. Note the crypto core is not yet imported by the app/worker (Prompt 04), so the placeholder bundle is unchanged (JS gzip 11.51 kB); libsodium sumo will enter the worker bundle next milestone.
+- **Purity audit (grep):** no `console.*`, DOM, storage, or network references in `src/crypto/`; imports are only intra-package + `libsodium-wrappers-sumo`.
+
+### Known follow-ups / decisions
+
+- Prompt 04: `vault.worker.ts` hosting this core off the main thread + encrypted SQLite/OPFS storage (session serialization encrypted form is ready for it).
+- Prompt 05: wire X3DH/ratchet envelopes into `MSG_SEND` payloads and contact exchange (initiator identity X25519 pub comes from the verified contact record).
+- Prompt 06: media chunk primitives are the per-chunk API for WebRTC file streaming; buffered `encryptMedia` suits ≤2 MB relay-lane media.
+- Design choices worth noting: root/chain steps are HKDF-based (not Signal's HMAC-split) per Prompt 03's domain-separation requirement — internally consistent on both peers, primitives remain audited libsodium only; `memzero` is a `fill(0)` (portable, pre-init safe) with identical observable semantics to libsodium's.
