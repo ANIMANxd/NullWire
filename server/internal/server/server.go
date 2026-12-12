@@ -75,6 +75,7 @@ type Server struct {
 	registry  *hub.Registry
 	prekeys   *hub.PreKeyStore
 	mailbox   *mailbox.Mailbox
+	ackRoutes *ackRouteCache
 	mux       *http.ServeMux
 	logger    *log.Logger
 	handshake *ipHandshakeLimiter
@@ -107,13 +108,14 @@ func New(cfg Config, verifier *auth.Verifier, registry *hub.Registry, prekeys *h
 		logger = log.New(io.Discard, "", 0)
 	}
 	s := &Server{
-		cfg:      cfg,
-		verifier: verifier,
-		registry: registry,
-		prekeys:  prekeys,
-		mailbox:  mb,
-		logger:   logger,
-		now:      time.Now,
+		cfg:       cfg,
+		verifier:  verifier,
+		registry:  registry,
+		prekeys:   prekeys,
+		mailbox:   mb,
+		ackRoutes: newAckRouteCache(defaultMaxAckRoutes),
+		logger:    logger,
+		now:       time.Now,
 	}
 	s.handshake = newIPHandshakeLimiter(cfg.HandshakeBurst, float64(cfg.HandshakeBurst)/60.0, s.now)
 	s.mux = http.NewServeMux()
@@ -197,6 +199,10 @@ func (s *Server) Run(ctx context.Context) error {
 	srv := &http.Server{
 		Handler:  s.mux,
 		ErrorLog: log.New(io.Discard, "", 0), // never log addrs/keys/payloads
+		// Bound slow-loris header reads. This covers reading the request
+		// headers (including the WS upgrade request) only; established
+		// WebSocket connections are hijacked and unaffected.
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ln) }()

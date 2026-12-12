@@ -1,0 +1,158 @@
+import { describe, expect, it } from 'vitest';
+
+import { hexToBytes } from '../../crypto/bytes';
+import { MemoryBackend } from '../../storage/backend';
+import { MemoryMediaBackend } from '../../storage/mediaStore';
+import type { WsSocketLike } from '../../transport/wsClient';
+import { VaultClient, type VaultPort } from '../../workers/vaultClient';
+import { VaultService } from '../../workers/vaultService';
+import { ChatStore } from '../chatStore.svelte';
+import { encodeContactCard } from '../contactCard';
+
+/** Direct VaultService port (no real Worker needed in Node tests). */
+class ServicePort implements VaultPort {
+  private listener: ((event: { data: unknown }) => void) | null = null;
+  constructor(private readonly service: VaultService) {}
+  postMessage(message: unknown): void {
+    const request = message as { id: number; method: string; params: unknown };
+    queueMicrotask(() => {
+      void (async () => {
+        try {
+          const result = await this.service.handle(request.method, request.params ?? {});
+          this.listener?.({ data: { id: request.id, ok: true, result } });
+        } catch (error) {
+          this.listener?.({
+            data: { id: request.id, ok: false, error: error instanceof Error ? error.message : 'failed' },
+          });
+        }
+      })();
+    });
+  }
+  addEventListener(_type: 'message', listener: (event: { data: unknown }) => void): void {
+    this.listener = listener;
+  }
+  removeEventListener(): void {
+    this.listener = null;
+  }
+}
+
+class FakeSocket implements WsSocketLike {
+  binaryType = '';
+  readyState = 0;
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: unknown) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  send(): void {}
+  close(): void {}
+}
+
+async function makeVaultClient(masterKeyHex: string): Promise<{ client: VaultClient; service: VaultService }> {
+  const service = await VaultService.openFromMasterKey(hexToBytes(masterKeyHex), {
+    backend: new MemoryBackend(),
+    mediaBackend: new MemoryMediaBackend(),
+    lockManager: null,
+  });
+  // VaultService is already open (host-level `init` is not needed here).
+  const client = new VaultClient(new ServicePort(service));
+  return { client, service };
+}
+
+describe('ChatStore onboarding + pagination', () => {
+  it('first run: generates identity, onboarding completes, connects to normalised URL', async () => {
+    const { client, service } = await makeVaultClient('a1'.repeat(32));
+    const socketUrls: string[] = [];
+    const store = new ChatStore({
+      vault: client,
+      vaultInitialized: true,
+      listenWakeEvents: false,
+      socketFactory: (url) => {
+        socketUrls.push(url);
+        return new FakeSocket();
+      },
+    });
+    await store.boot();
+    expect(store.phase).toBe('onboarding');
+    expect(store.own?.deviceIdHex).toHaveLength(32);
+
+    await store.completeOnboarding({
+      displayName: 'Alice',
+      serverUrl: '127.0.0.1:9999',
+      inviteTokenHex: '77'.repeat(32),
+    });
+    expect(store.phase).toBe('ready');
+    expect(store.serverUrl).toBe('ws://127.0.0.1:9999/ws');
+    expect(socketUrls).toContain('ws://127.0.0.1:9999/ws');
+    expect((await client.getContact(store.own?.deviceIdHex as string))?.displayName).toBe('Alice');
+
+    // Contact card for self carries identity pubkeys + name.
+    const ownCard = store.ownContactCard();
+    expect(ownCard).toContain(store.own?.deviceIdHex as string);
+    expect(ownCard).toContain(store.own?.ed25519PublicKeyHex as string);
+
+    store.close();
+    await service.close();
+  });
+
+  it('cursor pagination: 65 messages load 30 + 30 + 5 with no duplicates', async () => {
+    const { client, service } = await makeVaultClient('a1'.repeat(32));
+    const bob = await makeVaultClient('b2'.repeat(32));
+    const bobBundle = await bob.client.generateIdentity();
+
+    const store = new ChatStore({
+      vault: client,
+      vaultInitialized: true,
+      listenWakeEvents: false,
+      socketFactory: () => new FakeSocket(),
+    });
+    await store.boot();
+    await store.completeOnboarding({
+      displayName: 'Alice',
+      serverUrl: 'ws://127.0.0.1:9999/ws',
+      inviteTokenHex: '',
+    });
+
+    const peerId = await store.addContactFromText(encodeContactCard({
+      version: 1,
+      userId: bobBundle.deviceIdHex,
+      deviceIdHex: bobBundle.deviceIdHex,
+      ed25519PublicKeyHex: bobBundle.ed25519PublicKeyHex,
+      x25519PublicKeyHex: bobBundle.x25519PublicKeyHex,
+      displayName: 'Bob',
+    }));
+    expect(store.conversations.some((c) => c.id === peerId && c.title === 'Bob')).toBe(true);
+    expect(store.conversations.find((c) => c.id === peerId)?.safetyNumber).toMatch(/^\d{60}$/);
+
+    for (let i = 0; i < 65; i++) {
+      await client.putMessage({
+        id: `seed-${i}`,
+        conversationId: peerId,
+        senderDeviceIdHex: peerId,
+        createdAt: 1000 + i,
+        status: 'delivered',
+        kind: 'text',
+        payload: { text: `msg-${i}` },
+      });
+    }
+
+    await store.selectConversation(peerId);
+    expect(store.messages).toHaveLength(30);
+    expect(store.messages[0]?.text).toBe('msg-35');
+    expect(store.messages[29]?.text).toBe('msg-64');
+    expect(store.hasMoreOlder).toBe(true);
+
+    await store.loadOlder();
+    expect(store.messages).toHaveLength(60);
+    expect(store.messages[0]?.text).toBe('msg-5');
+
+    await store.loadOlder();
+    expect(store.messages).toHaveLength(65);
+    expect(store.messages[0]?.text).toBe('msg-0');
+    expect(store.hasMoreOlder).toBe(false);
+    expect(new Set(store.messages.map((m) => m.id)).size).toBe(65);
+
+    store.close();
+    await service.close();
+    await bob.service.close();
+  });
+});

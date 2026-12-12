@@ -200,11 +200,24 @@ func (m *Mailbox) Ack(device, msgID [16]byte) bool {
 
 // Peek returns copies of the device's queued frames in FIFO order without
 // removing them. Entries leave the mailbox only via Ack, eviction, TTL,
-// or Close. Expired head entries are dropped first.
+// or Close. Expired entries for this device are dropped first — scanning
+// the whole device queue rather than only the head prefix, because a
+// backwards clock jump can make a later entry expire before an earlier
+// one (expiry times are otherwise monotonic in insertion order).
 func (m *Mailbox) Peek(device [16]byte) []Message {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.expireHeadLocked(m.now())
+	now := m.now()
+	if box, ok := m.boxes[device]; ok {
+		for el := box.queue.Front(); el != nil; {
+			next := el.Next()
+			e := el.Value.(*entry)
+			if !now.Before(e.expiresAt) {
+				m.removeLocked(e)
+			}
+			el = next
+		}
+	}
 	box, ok := m.boxes[device]
 	if !ok || box.queue.Len() == 0 {
 		return nil

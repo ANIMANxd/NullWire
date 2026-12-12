@@ -125,6 +125,37 @@
   }
 }
 
+/*
+ * Light theme (Prompt 05): remaps the same semantic tokens — components
+ * only ever reference token utilities, so this single block re-skins the
+ * whole app. Dark (AMOLED) remains the default per the design system.
+ */
+html[data-theme='light'] {
+  --color-primary: #16A34A;
+  --color-on-primary: #FFFFFF;
+  --color-primary-container: #DCF5E5;
+  --color-on-primary-container: #0B5C2A;
+  --color-warning: #D97706;
+  --color-warning-container: #FDF0DC;
+  --color-on-warning-container: #92400E;
+  --color-surface: #F5F6F8;
+  --color-surface-video: #EAEDF1;
+  --color-surface-sidebar: #FFFFFF;
+  --color-surface-elevated: #FFFFFF;
+  --color-surface-card: #ECEFF3;
+  --color-surface-active-row: #E4EBE6;
+  --color-surface-segment-active: #E2E8F0;
+  --color-bubble-incoming: #ECEFF3;
+  --color-bubble-outgoing: #DFF3E5;
+  --color-on-surface: #171A1F;
+  --color-on-surface-muted: #5B6472;
+  --color-outline: #D5DBE3;
+  --color-outline-desktop: #D5DBE3;
+  --color-outline-subtle: #E4E8ED;
+  --color-outline-outgoing: #A9DDBB;
+  --color-outline-pip: #C3CAD3;
+}
+
 @keyframes relay-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }

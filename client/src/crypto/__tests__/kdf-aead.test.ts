@@ -37,6 +37,20 @@ describe('hkdfSha256 (RFC 5869)', () => {
     expect(bytesToHex(a)).toBe(bytesToHex(a2));
   });
 
+  it('non-32-byte salts match independent HKDF (33-64B manual path, >64B hashed path)', async () => {
+    // Expected values computed with Python hmac/hashlib HKDF (salt =
+    // bytes(range(n)), IKM = 0x11*32, info = "NullWire-v1-X3DH", L=32).
+    const ikm = hexToBytes('11'.repeat(32));
+    const salt40 = Uint8Array.from({ length: 40 }, (_v, i) => i);
+    const salt100 = Uint8Array.from({ length: 100 }, (_v, i) => i);
+    expect(bytesToHex(await deriveKey(ikm, 'NullWire-v1-X3DH', 32, salt40))).toBe(
+      '11202000292b58324091a44635d701b4058bbb35a3d94c17e34de58698420a94',
+    );
+    expect(bytesToHex(await deriveKey(ikm, 'NullWire-v1-X3DH', 32, salt100))).toBe(
+      'a1ca48ddd176eb586b1cc5b1a69bdbfce25d8f947993949035757ece619326a9',
+    );
+  });
+
   it('rejects invalid output lengths', async () => {
     await expect(hkdfSha256(new Uint8Array([1]), null, new Uint8Array(0), 0)).rejects.toThrowError(
       'invalid HKDF output length',

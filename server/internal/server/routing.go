@@ -282,6 +282,9 @@ func (s *Server) handleMsgSend(conn *wsConn, f *protocol.Frame) error {
 	if err != nil {
 		return s.fatalMalformed(conn, f.MsgID)
 	}
+	// Remember who sent this MsgID so the recipient's MSG_ACK can be
+	// forwarded back (delivered ticks); metadata only, never payloads.
+	s.ackRoutes.remember(f.MsgID, conn.deviceID)
 	if s.registry.SendTo(f.TargetDeviceID, enc) {
 		return nil // online delivery: mailbox untouched
 	}
@@ -300,6 +303,25 @@ func (s *Server) handleMsgAck(conn *wsConn, f *protocol.Frame) error {
 	// Both DELIVERED and REJECTED are terminal for the queued copy:
 	// Ack zeroes the frame bytes immediately (clear) in RAM.
 	s.mailbox.Ack(conn.deviceID, p.AckedMsgID)
+	// Forward a copy to the original sender (when known and not the
+	// acker itself) so it can advance queued → sent → delivered and drop
+	// its outbox entry. The payload carries only the acked MsgID + status.
+	if sender, ok := s.ackRoutes.lookupAndForget(p.AckedMsgID); ok && sender != conn.deviceID {
+		payload, err := protocol.AppendMsgAckPayload(nil, p)
+		if err == nil {
+			enc, err := protocol.EncodeFrame(&protocol.Frame{
+				Version:        protocol.Version1,
+				Type:           protocol.FrameTypeMsgAck,
+				MsgID:          f.MsgID,
+				TargetDeviceID: sender,
+				TimestampMs:    s.nowMs(),
+				Payload:        payload,
+			})
+			if err == nil {
+				s.registry.SendTo(sender, enc)
+			}
+		}
+	}
 	return nil
 }
 

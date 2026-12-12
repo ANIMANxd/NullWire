@@ -10,5 +10,8 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.{test,spec}.{ts,js}'],
+    // Argon2id derivations (and the Go-relay integration test) can exceed
+    // the 5s default when Vitest runs files in parallel on a loaded host.
+    testTimeout: 30_000,
   },
 });

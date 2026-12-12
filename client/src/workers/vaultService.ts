@@ -15,8 +15,9 @@
  * Vitest without a real Worker.
  */
 
-import { assertLength, bytesToHex, concatBytes, hexToBytes } from '../crypto/bytes';
-import { generateIdentity, type DeviceIdentity } from '../crypto/identity';
+import { assertLength, bytesToHex, concatBytes, equalBytes, hexToBytes } from '../crypto/bytes';
+import { generateIdentity, generateX25519KeyPair, safetyNumber as computeSafetyNumber, type DeviceIdentity } from '../crypto/identity';
+import { initSodium } from '../crypto/sodium';
 import { deserializeSessionEncrypted, encryptMessage, decryptMessage, initInitiatorSession, initResponderSession, serializeSessionEncrypted, type RatchetSession } from '../crypto/ratchet';
 import { x3dhInitiator, x3dhResponder } from '../crypto/x3dh';
 import { VaultDatabase, type LockManagerLike, type MessageInput } from '../storage/db';
@@ -58,6 +59,10 @@ function optBoolean(params: Record<string, unknown>, key: string): boolean | und
 function optNumber(params: Record<string, unknown>, key: string): number | undefined {
   const value = params[key];
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function clampInt(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
 function hexField(params: Record<string, unknown>, key: string, byteLength?: number): Uint8Array {
@@ -164,6 +169,52 @@ export class VaultService {
       case 'loadIdentityPublic': {
         const identity = await this.db.loadIdentity();
         return identity === null ? null : publicBundle(identity);
+      }
+      case 'signAuthChallenge': {
+        // Ed25519 challenge-response (PROTOCOL.md §4.2): the signature over
+        // nonce‖DeviceID is produced here so the private key never leaves
+        // the worker. Only public material + the signature cross the RPC.
+        const identity = await this.requireIdentity();
+        const nonce = hexField(p, 'nonceHex', 32);
+        const S = await initSodium();
+        const signature = S.crypto_sign_detached(
+          concatBytes(nonce, identity.deviceId),
+          identity.ed25519.privateKey,
+        );
+        return {
+          signatureHex: bytesToHex(signature),
+          deviceIdHex: bytesToHex(identity.deviceId),
+          ed25519PublicKeyHex: bytesToHex(identity.ed25519.publicKey),
+        };
+      }
+      case 'ensurePreKeys': {
+        // Replenish one-time prekeys when the unconsumed count drops below
+        // the requested floor (transport uploads a fresh bundle on every
+        // reconnect and calls this first). Consumed OPKs are removed from
+        // the identity at responder time, so this count is the true
+        // remaining supply.
+        const identity = await this.requireIdentity();
+        const minCount = clampInt(optNumber(p, 'minCount') ?? 10, 0, 100);
+        const batchSize = clampInt(optNumber(p, 'batchSize') ?? 32, 1, 64);
+        if (identity.oneTimePreKeys.length < minCount) {
+          for (let i = 0; i < batchSize; i++) {
+            const pair = await generateX25519KeyPair();
+            const S = await initSodium();
+            identity.oneTimePreKeys.push({
+              keyId: S.randombytes_buf(16),
+              publicKey: pair.publicKey,
+              privateKey: pair.privateKey,
+            });
+          }
+          await this.db.saveIdentity(identity);
+        }
+        return publicBundle(identity);
+      }
+      case 'safetyNumber': {
+        const identity = await this.requireIdentity();
+        const peerEd = hexField(p, 'peerEd25519PublicKeyHex', 32);
+        const result = await computeSafetyNumber(identity.ed25519.publicKey, peerEd);
+        return { digits: result.digits, formatted: result.formatted, qrPayload: result.qrPayload };
       }
       case 'putContact':
         return this.db.upsertContact({
@@ -348,6 +399,19 @@ export class VaultService {
       ownDeviceId: identity.deviceId,
       peerDeviceId: hexToBytes(peerDeviceIdHex),
     });
+    // Consume the one-time prekey (if any) so it can never be re-issued by
+    // a later PREKEY_UPLOAD: the remaining count in the identity is the
+    // true unconsumed supply that ensurePreKeys replenishes.
+    const usedOpkId = optHexField(p, 'oneTimePreKeyIdHex', 16);
+    if (usedOpkId !== null) {
+      const before = identity.oneTimePreKeys.length;
+      identity.oneTimePreKeys = identity.oneTimePreKeys.filter(
+        (candidate) => !equalBytes(candidate.keyId, usedOpkId),
+      );
+      if (identity.oneTimePreKeys.length !== before) {
+        await this.db.saveIdentity(identity);
+      }
+    }
     this.sessions.set(peerDeviceIdHex, session);
     await this.db.upsertPeerDevice({
       deviceId: peerDeviceIdHex,

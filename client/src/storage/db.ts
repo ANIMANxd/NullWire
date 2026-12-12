@@ -347,12 +347,16 @@ export class VaultDatabase {
         await closedGate; // hold the lock until close()
       },
     );
-    // The lock promise settles at close(); swallow its eventual outcome
-    // here (init errors are reported via initSettled). close() awaits it
-    // so a subsequent open in the same context deterministically sees
-    // the lock released.
+    // The lock promise settles at close(); init errors are reported via
+    // initSettled. If request() itself rejects before the callback ever
+    // runs (lock backend failure), propagate that too — otherwise
+    // initSettled would never settle and open() would hang forever.
+    // close() awaits lockHeld so a subsequent open in the same context
+    // deterministically sees the lock released.
     this.lockHeld = lockHeld;
-    lockHeld.catch(() => undefined);
+    lockHeld.catch((error: unknown) => {
+      signalInit(error);
+    });
     await initSettled;
   }
 

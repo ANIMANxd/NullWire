@@ -205,6 +205,29 @@ func TestTTLExpirySweepAndPeek(t *testing.T) {
 	}
 }
 
+// Regression (Prompt R audit): with a backwards clock jump, a later
+// entry can expire before an earlier one. Peek must not deliver the
+// expired non-head entry (head-only expiry missed it).
+func TestPeekDropsNonHeadExpiredAfterClockJump(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	mb := NewWithClock(testConfig(), clock.now) // TTL 1h
+	dev := devID(0x61)
+	t0 := clock.now()
+	_ = t0
+	mb.Enqueue(dev, msgID(1), []byte("early-long-lived"))
+	clock.advance(-30 * time.Minute)                       // clock jumps backwards to t0-30m
+	mb.Enqueue(dev, msgID(2), []byte("later-short-lived")) // expires t0+30m
+	clock.advance(75 * time.Minute)                        // now t0+45m: early age 45m (alive, expires t0+60m); later age 75m (expired)
+
+	got := mb.Peek(dev)
+	if len(got) != 1 || string(got[0].Frame) != "early-long-lived" {
+		t.Fatalf("Peek = %+v, want only the unexpired early entry", got)
+	}
+	if mb.Len(dev) != 1 {
+		t.Fatalf("Len = %d, want 1 (expired entry removed)", mb.Len(dev))
+	}
+}
+
 func TestCloseWipesEverythingAndRejectsEnqueue(t *testing.T) {
 	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	mb := NewWithClock(testConfig(), clock.now)

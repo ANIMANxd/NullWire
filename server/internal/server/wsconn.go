@@ -110,7 +110,10 @@ func (c *wsConn) pump() {
 }
 
 func (c *wsConn) writeFrame(frameBytes []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Generous per-write bound: a max-size 2.2 MB frame on a slow mobile
+	// link (hundreds of kbit/s) legitimately needs tens of seconds; the
+	// timeout exists only to reap writes to dead peers eventually.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	return c.ws.Write(ctx, websocket.MessageBinary, frameBytes)
 }

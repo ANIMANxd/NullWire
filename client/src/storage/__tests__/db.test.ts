@@ -252,6 +252,20 @@ describe('restart persistence', () => {
 });
 
 describe('single-tab lock coordination', () => {
+  // Regression (Prompt R audit): if the lock backend rejects request()
+  // before invoking the callback, open() must reject with that error
+  // instead of hanging forever on a never-settling promise.
+  it('propagates lock-backend rejection instead of hanging', async () => {
+    const exploding: LockManagerLike = {
+      request: async () => {
+        throw new Error('lock backend unavailable');
+      },
+    };
+    await expect(
+      VaultDatabase.open({ masterKey: MASTER_KEY, backend: new MemoryBackend(), lockManager: exploding }),
+    ).rejects.toThrowError('lock backend unavailable');
+  });
+
   it('second concurrent open fails cleanly; succeeds after first closes', async () => {
     const backend = new MemoryBackend();
     const locks = new FakeLockManager();

@@ -132,6 +132,52 @@ export class VaultClient {
     return this.call<PublicIdentityBundle | null>('loadIdentityPublic', {});
   }
 
+  /** Ed25519-sign `nonce‖DeviceID` inside the worker (auth handshake). */
+  signAuthChallenge(nonceHex: string): Promise<{ signatureHex: string; deviceIdHex: string; ed25519PublicKeyHex: string }> {
+    return this.call('signAuthChallenge', { nonceHex });
+  }
+
+  /** Replenish one-time prekeys below `minCount`, then return the public bundle. */
+  ensurePreKeys(params: { minCount?: number; batchSize?: number } = {}): Promise<PublicIdentityBundle> {
+    return this.call<PublicIdentityBundle>('ensurePreKeys', params);
+  }
+
+  /** 60-digit safety number for (own identity, peer Ed25519 pubkey), computed in-worker. */
+  safetyNumberFor(peerEd25519PublicKeyHex: string): Promise<{ digits: string; formatted: string; qrPayload: string }> {
+    return this.call('safetyNumber', { peerEd25519PublicKeyHex });
+  }
+
+  async getPeerDevice(deviceIdHex: string): Promise<{
+    deviceId: string;
+    userId: string | null;
+    ed25519PubKeyHex: string | null;
+    hasSession: boolean;
+    updatedAt: number;
+  } | null> {
+    return this.call('getPeerDevice', { deviceIdHex });
+  }
+
+  upsertPeerDevice(input: { deviceIdHex: string; userId?: string | null; ed25519PubKeyHex?: string | null }): Promise<unknown> {
+    return this.call('upsertPeerDevice', input);
+  }
+
+  getMessage(id: string): Promise<MessageRecord | null> {
+    return this.call<MessageRecord | null>('getMessage', { id });
+  }
+
+  getConversation(id: string): Promise<ConversationRecord | null> {
+    return this.call<ConversationRecord | null>('getConversation', { id });
+  }
+
+  setSyncWatermark(key: string, value: string): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('setSyncWatermark', { key, value });
+  }
+
+  async getSyncWatermark(key: string): Promise<string | null> {
+    const result = await this.call<{ value: string | null }>('getSyncWatermark', { key });
+    return result.value;
+  }
+
   putContact(input: { peerUserId: string; displayName: string; verified?: boolean; safetyNumber?: string | null }): Promise<ContactRecord> {
     return this.call<ContactRecord>('putContact', input);
   }
@@ -150,6 +196,8 @@ export class VaultClient {
     title?: string | null;
     lastMessagePreview?: string | null;
     unreadCount?: number;
+    updatedAt?: number;
+    lastMessageAt?: number | null;
   }): Promise<ConversationRecord> {
     return this.call<ConversationRecord>('upsertConversation', input);
   }

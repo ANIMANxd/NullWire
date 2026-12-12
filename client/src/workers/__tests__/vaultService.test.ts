@@ -124,6 +124,82 @@ describe('VaultService identity + sessions (worker-owned keys)', () => {
     await aliceRestarted.close();
   });
 
+  it('signAuthChallenge verifies over nonce||DeviceID and leaks no private key', async () => {
+    const svc = await makeService(ALICE_KEY);
+    const bundle = (await svc.handle('generateIdentity', {})) as {
+      deviceIdHex: string;
+      ed25519PublicKeyHex: string;
+    };
+    const nonce = hexToBytes('c3'.repeat(32));
+    const signed = (await svc.handle('signAuthChallenge', {
+      nonceHex: bytesToHex(nonce),
+    })) as { signatureHex: string; deviceIdHex: string; ed25519PublicKeyHex: string };
+    expect(signed.deviceIdHex).toBe(bundle.deviceIdHex);
+    expect(signed.ed25519PublicKeyHex).toBe(bundle.ed25519PublicKeyHex);
+    const S = await initSodium();
+    const message = new Uint8Array(48);
+    message.set(nonce, 0);
+    message.set(hexToBytes(bundle.deviceIdHex), 32);
+    expect(S.crypto_sign_verify_detached(hexToBytes(signed.signatureHex), message, hexToBytes(bundle.ed25519PublicKeyHex))).toBe(true);
+    expect(JSON.stringify(signed)).not.toContain('privateKey');
+    await svc.close();
+  });
+
+  it('ensurePreKeys replenishes below the floor and respondSession consumes the OPK', async () => {
+    const alice = await makeService(ALICE_KEY, new MemoryBackend(), new MemoryMediaBackend());
+    const bob = await makeService(BOB_KEY, new MemoryBackend(), new MemoryMediaBackend());
+    const aliceBundle = (await alice.handle('generateIdentity', {})) as {
+      deviceIdHex: string;
+      x25519PublicKeyHex: string;
+      ed25519PublicKeyHex: string;
+    };
+    const bobBundle = (await bob.handle('generateIdentity', {})) as {
+      deviceIdHex: string;
+      ed25519PublicKeyHex: string;
+      x25519PublicKeyHex: string;
+      signedPreKeyPublicKeyHex: string;
+      signedPreKeySignatureHex: string;
+      oneTimePreKeys: Array<{ keyIdHex: string; publicKeyHex: string }>;
+    };
+    // Above the floor: no change.
+    const noOp = (await alice.handle('ensurePreKeys', { minCount: 10 })) as { oneTimePreKeys: unknown[] };
+    expect(noOp.oneTimePreKeys).toHaveLength(32);
+    // Below a (test-raised) floor: batch appended.
+    const topped = (await alice.handle('ensurePreKeys', { minCount: 33, batchSize: 4 })) as { oneTimePreKeys: unknown[] };
+    expect(topped.oneTimePreKeys).toHaveLength(36);
+
+    const usedOpk = bobBundle.oneTimePreKeys[1] as { keyIdHex: string; publicKeyHex: string };
+    const initiated = (await alice.handle('initiateSession', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      peerBundle: {
+        identityEd25519PublicKeyHex: bobBundle.ed25519PublicKeyHex,
+        identityX25519PublicKeyHex: bobBundle.x25519PublicKeyHex,
+        signedPreKeyPublicKeyHex: bobBundle.signedPreKeyPublicKeyHex,
+        signedPreKeySignatureHex: bobBundle.signedPreKeySignatureHex,
+        oneTimePreKey: usedOpk,
+      },
+    })) as { ephemeralPublicKeyHex: string };
+    await bob.handle('respondSession', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      ephemeralPublicKeyHex: initiated.ephemeralPublicKeyHex,
+      initiatorIdentityX25519PublicKeyHex: aliceBundle.x25519PublicKeyHex,
+      oneTimePreKeyIdHex: usedOpk.keyIdHex,
+    });
+    const bobAfter = (await bob.handle('loadIdentityPublic', {})) as { oneTimePreKeys: Array<{ keyIdHex: string }> };
+    expect(bobAfter.oneTimePreKeys).toHaveLength(31);
+    expect(bobAfter.oneTimePreKeys.map((k) => k.keyIdHex)).not.toContain(usedOpk.keyIdHex);
+
+    // Safety number computed in-worker is symmetric with the pure helper's shape.
+    const safety = (await alice.handle('safetyNumber', {
+      peerEd25519PublicKeyHex: bobBundle.ed25519PublicKeyHex,
+    })) as { digits: string; formatted: string };
+    expect(safety.digits).toMatch(/^\d{60}$/);
+    expect(safety.formatted.split(' ')).toHaveLength(12);
+
+    await alice.close();
+    await bob.close();
+  });
+
   it('CRUD + media through handle()', async () => {
     const svc = await makeService(ALICE_KEY);
     await svc.handle('putContact', { peerUserId: 'u9', displayName: 'Nine' });

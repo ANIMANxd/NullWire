@@ -87,7 +87,7 @@ here are reserved and MUST be rejected by decoders.
 | `0x06` | `PREKEY_BUNDLE` | Server → Client | §4.6 |
 | `0x07` | `MSG_SEND` | Client → Server | §4.7 |
 | `0x08` | `MSG_DELIVER` | Server → Client | §4.7 |
-| `0x09` | `MSG_ACK` | Client → Server | §4.8 |
+| `0x09` | `MSG_ACK` | Client → Server; relay forwards a copy Server → Client to the original sender (Prompt 05, so senders can drop their outbox entry and show `delivered`) | §4.8 |
 | `0x0A` | `RTC_SIGNAL` | Either (relay-forwarded) | §4.9 |
 | `0x0B` | `PUSH_REGISTER` | Client → Server | §4.10 |
 | `0x0C` | `PING` | Either | §4.11 |
@@ -192,7 +192,9 @@ MUST equal `len(payload) - 20` exactly (`envelope length mismatch`).
 | `16` | 1B | `status` — `0x00` = `DELIVERED`, `0x01` = `REJECTED`. Other values are invalid. |
 
 Validation: `len(payload) == 17` (`invalid payload length`); status in
-`{0x00, 0x01}` (`invalid MSG_ACK status`).
+`{0x00, 0x01}` (`invalid MSG_ACK status`). The relay wipes the queued copy
+(if any) on receipt and, when it still knows the original sender for that
+MsgID (bounded RAM-only route cache), forwards the same payload to them.
 
 ### 4.9 `RTC_SIGNAL` — at least 1 byte
 
