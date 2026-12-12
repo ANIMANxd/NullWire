@@ -36,7 +36,7 @@ import {
 import { createVaultWorker, type VaultClient } from '../workers/vaultClient';
 import { createMediaWorker, type MediaImageProcessor } from '../workers/mediaClient';
 import { RtcFileTransferManager, SIGNAL_ROUTE_CALL, type PeerConnectionLike, type TransferSnapshot, type TransferState } from '../rtc/fileTransfer';
-import { CallManager, type AudioOutputDevice, type CallPeerConnectionLike, type CallSnapshot } from '../rtc/callManager';
+import { CallManager, describeCallFailure, type AudioOutputDevice, type CallPeerConnectionLike, type CallSnapshot } from '../rtc/callManager';
 import type {
   DeviceDirectoryView,
   OwnDeviceInfo,
@@ -503,7 +503,7 @@ export class ChatStore {
         peerConnectionFactory: this.options.callPeerConnectionFactory,
         callbacks: {
           onChange: (snap) => {
-            const title = this.conversations.find((c) => c.peerDeviceIdHex === snap.peerHex)?.title;
+            const title = this.titleForPeerDevice(snap.peerHex);
             this.call = title !== undefined ? { ...snap, peerName: title } : snap;
             this.handleCallSnapshot(snap);
           },
@@ -630,6 +630,10 @@ export class ChatStore {
         this.errorMessage = 'The relay did not accept this device. Check the invite token in Settings.';
       }
       if (msgIdHex !== undefined) {
+        // Correlate relay UNKNOWN_DEVICE errors with an in-flight call
+        // offer so it fails fast as "Peer offline" (and multi-device
+        // retry can ring the peer's next device) instead of timing out.
+        this.callManager?.handleSignalError(msgIdHex);
         this.fileTransfers?.handleSignalError(msgIdHex, code);
       }
     };
@@ -1815,24 +1819,80 @@ export class ChatStore {
     await this.startCallWith(true);
   }
 
+  // Multi-device call retry state (Fix 1): when an offer proves
+  // undeliverable (relay UNKNOWN_DEVICE for that device), the ended
+  // snapshot is suppressed (not logged) and the next candidate rings.
+  private callRetryCandidates: string[] = [];
+  private callRetryVideo = false;
+  private callRetryPeerName = '';
+  private callRetryConversationId = '';
+  private callRetryLogPeerHex = '';
+
   private async startCallWith(video: boolean): Promise<void> {
-    const peerHex = this.activeConversationId;
-    if (peerHex === null || this.callManager === null) return;
-    try {
-      await this.callManager.startCall(peerHex, {
-        video,
-        peerName: this.activeConversation?.title ?? peerHex,
-      });
-    } catch {
-      this.errorMessage = 'Could not start the call. Check camera/microphone permissions and the relay connection.';
+    const conversationId = this.activeConversationId;
+    const active = this.activeConversation;
+    if (conversationId === null || this.callManager === null || active?.kind === 'group') return;
+    const primary = active?.peerDeviceIdHex ?? conversationId;
+    const peerName = active?.title ?? primary;
+    const candidates =
+      this.messaging !== null
+        ? await this.messaging.resolveCallTargetDeviceIds(primary, active?.userIdHex).catch(() => [primary.toLowerCase()])
+        : [primary.toLowerCase()];
+    this.callRetryVideo = video;
+    this.callRetryPeerName = peerName;
+    this.callRetryConversationId = conversationId;
+    this.callRetryLogPeerHex = primary.toLowerCase();
+    await this.startCallToCandidates(candidates, video, peerName, conversationId, primary.toLowerCase());
+  }
+
+  private async startCallToCandidates(
+    candidates: string[],
+    video: boolean,
+    peerName: string,
+    conversationId: string,
+    logPeerHex: string,
+  ): Promise<void> {
+    const manager = this.callManager;
+    if (manager === null) return;
+    for (let i = 0; i < candidates.length; i++) {
+      const target = candidates[i] as string;
+      if (this.messaging !== null && !(await this.messaging.tryEnsureCallSession(target).catch(() => false))) {
+        continue; // no session/prekey bundle for this device: try the next
+      }
+      this.callRetryCandidates = candidates.slice(i + 1);
+      const recordedBefore = new Set(this.recordedCallIds);
+      try {
+        await manager.startCall(target, { video, peerName });
+        return;
+      } catch (e) {
+        const reason = describeCallFailure(e);
+        const recordedNew = [...this.recordedCallIds].some((id) => !recordedBefore.has(id));
+        if (recordedNew) {
+          // CallManager already ended+recorded this attempt with a
+          // failureReason (or the undeliverable-offer retry above is
+          // already ringing the next device): don't double-log.
+          return;
+        }
+        if (reason === 'Peer offline' && i < candidates.length - 1) {
+          continue;
+        }
+        await this.recordFailedCallPill({ conversationId, peerHex: logPeerHex, video, reason });
+        this.errorMessage = `Could not start the call — ${reason}.`;
+        return;
+      }
     }
+    this.callRetryCandidates = [];
+    const reason = this.isConnected ? 'Peer offline' : 'Relay not connected';
+    await this.recordFailedCallPill({ conversationId, peerHex: logPeerHex, video, reason });
+    this.errorMessage =
+      reason === 'Peer offline' ? 'Could not start the call — peer offline.' : 'Could not start the call — relay not connected.';
   }
 
   async acceptCall(video: boolean): Promise<void> {
     try {
       await this.callManager?.acceptCall(video);
-    } catch {
-      this.errorMessage = 'Could not join the call. Check camera/microphone permissions.';
+    } catch (e) {
+      this.errorMessage = `Could not join the call — ${describeCallFailure(e)}.`;
     }
   }
 
@@ -1874,32 +1934,119 @@ export class ChatStore {
 
   // --- call logs (Bug 4) ----------------------------------------------------------
 
+  /** Resolve a signaling device id back to its user id via the directory. */
+  private userIdForDevice(deviceHex: string): string {
+    const d = deviceHex.toLowerCase();
+    return (
+      this.deviceDirectory?.users.find((u) => u.devices.some((dev) => dev.deviceIdHex.toLowerCase() === d))
+        ?.userIdHex.toLowerCase() ?? d
+    );
+  }
+
+  /** Display title for a call peer device: conversation → user → contact (Fix 1). */
+  private titleForPeerDevice(deviceHex: string): string | undefined {
+    const d = deviceHex.toLowerCase();
+    const byDevice = this.conversations.find((c) => c.peerDeviceIdHex.toLowerCase() === d)?.title;
+    if (byDevice !== undefined) return byDevice;
+    const uid = this.userIdForDevice(d);
+    const byUser = this.conversations.find((c) => c.userIdHex?.toLowerCase() === uid)?.title;
+    if (byUser !== undefined) return byUser;
+    const byContact = this.contacts.find((c) => c.peerUserId.toLowerCase() === d)?.displayName;
+    if (byContact !== undefined) return byContact;
+    return uid !== d ? this.displayNameForUser(uid) : undefined;
+  }
+
   private handleCallSnapshot(snap: CallSnapshot): void {
     if (snap.state !== 'ended') return;
     if (this.recordedCallIds.has(snap.callId)) return;
     this.recordedCallIds.add(snap.callId);
     if (this.recordedCallIds.size > 500) this.recordedCallIds.clear();
+    // Undeliverable offer with more candidate devices queued: suppress
+    // this attempt's pill/log and ring the next device instead (Fix 1).
+    if (snap.failureReason === 'Peer offline' && this.callRetryCandidates.length > 0) {
+      const next = this.callRetryCandidates;
+      this.callRetryCandidates = [];
+      void this.startCallToCandidates(
+        next,
+        this.callRetryVideo,
+        this.callRetryPeerName,
+        this.callRetryConversationId,
+        this.callRetryLogPeerHex,
+      );
+      return;
+    }
     void this.recordCallOutcome(snap);
   }
 
   private async recordCallOutcome(snap: CallSnapshot): Promise<void> {
-    const vault = this.vault;
-    if (vault === null) return;
     const outcome = mapCallOutcome(snap);
-    const mediaType: 'voice' | 'video' = snap.video ? 'video' : 'voice';
-    const direction: 'outgoing' | 'incoming' = snap.direction === 'in' ? 'incoming' : 'outgoing';
     const durationSec =
       snap.startedAt !== null && snap.endedAt !== null
         ? Math.max(0, Math.round((snap.endedAt - snap.startedAt) / 1000))
         : 0;
-    const createdAt = snap.endedAt ?? Date.now();
-    const conversationId = snap.peerHex;
-    const label = callEventLabel({ mediaType, direction, outcome, durationSec });
+    await this.persistCallEvent({
+      callId: snap.callId,
+      conversationId: snap.peerHex,
+      peerHex: snap.peerHex,
+      mediaType: snap.video ? 'video' : 'voice',
+      direction: snap.direction === 'in' ? 'incoming' : 'outgoing',
+      outcome,
+      durationSec,
+      createdAt: snap.endedAt ?? Date.now(),
+      ...(outcome === 'failed' && snap.failureReason !== undefined ? { failureReason: snap.failureReason } : {}),
+    });
+  }
+
+  /** Record a call that never got a snapshot (e.g. getUserMedia denied) with a human reason (Fix 1). */
+  private async recordFailedCallPill(input: {
+    conversationId: string;
+    peerHex: string;
+    video: boolean;
+    reason: string;
+  }): Promise<void> {
+    const idBytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(idBytes);
+    const callId = bytesToHex(idBytes);
+    this.recordedCallIds.add(callId);
+    await this.persistCallEvent({
+      callId,
+      conversationId: input.conversationId,
+      peerHex: input.peerHex,
+      mediaType: input.video ? 'video' : 'voice',
+      direction: 'outgoing',
+      outcome: 'failed',
+      durationSec: 0,
+      createdAt: Date.now(),
+      failureReason: input.reason,
+    });
+  }
+
+  private async persistCallEvent(input: {
+    callId: string;
+    conversationId: string;
+    peerHex: string;
+    mediaType: 'voice' | 'video';
+    direction: 'outgoing' | 'incoming';
+    outcome: 'completed' | 'missed' | 'declined' | 'failed';
+    durationSec: number;
+    createdAt: number;
+    failureReason?: string;
+  }): Promise<void> {
+    const vault = this.vault;
+    if (vault === null) return;
+    const { callId, conversationId, peerHex, mediaType, direction, outcome, durationSec, createdAt } = input;
+    const label = callEventLabel({
+      mediaType,
+      direction,
+      outcome,
+      durationSec,
+      ...(input.failureReason !== undefined ? { failureReason: input.failureReason } : {}),
+    });
     try {
       await vault.putCallLog({
-        id: snap.callId,
+        id: callId,
         conversationId,
-        peerUserId: snap.peerHex,
+        peerUserId: peerHex,
         mediaType,
         direction,
         outcome,
@@ -1909,12 +2056,12 @@ export class ChatStore {
     } catch {
       return; // logging must never break call teardown UX
     }
-    const messageId = `call-${snap.callId}`;
+    const messageId = `call-${callId}`;
     try {
       await vault.putMessage({
         id: messageId,
         conversationId,
-        senderDeviceIdHex: direction === 'outgoing' ? (this.own?.deviceIdHex ?? snap.peerHex) : snap.peerHex,
+        senderDeviceIdHex: direction === 'outgoing' ? (this.own?.deviceIdHex ?? peerHex) : peerHex,
         createdAt,
         status: 'delivered',
         kind: 'call',
@@ -1950,8 +2097,8 @@ export class ChatStore {
       ...log,
       title:
         this.conversations.find((c) => c.id === log.conversationId)?.title ??
-        this.contacts.find((c) => c.peerUserId === log.peerUserId)?.displayName ??
-        this.displayNameForUser(log.peerUserId),
+        this.titleForPeerDevice(log.peerUserId) ??
+        this.displayNameForUser(this.userIdForDevice(log.peerUserId)),
     }));
   }
 

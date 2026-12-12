@@ -144,7 +144,7 @@
       <div class="flex flex-col gap-xs">
         <h2 class="font-title text-title-md text-on-surface">Call ended</h2>
         <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">
-          {displayName} • {timerText}{call.endReason !== null ? ` • ${call.endReason}` : ''}
+          {displayName} • {timerText}{call.failureReason ? ` • ${call.failureReason}` : call.endReason !== null ? ` • ${call.endReason}` : ''}
         </span>
       </div>
       <button

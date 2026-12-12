@@ -4,6 +4,7 @@ import { bytesToHex, concatBytes, hexToBytes, utf8Encode } from '../../crypto/by
 import { RtcSignalSubtype, type RtcConfigPayload } from '../../protocol';
 import {
   CallManager,
+  describeCallFailure,
   isDesktopLike,
   videoConstraintsFor,
   type CallPeerConnectionLike,
@@ -67,7 +68,7 @@ class FakePC implements CallPeerConnectionLike {
   lastOfferOptions: unknown = null;
   remoteDescriptionSet: unknown = null;
   restartIce = vi.fn(() => undefined);
-  addIceCandidate = vi.fn(async () => undefined);
+  addIceCandidate = vi.fn(async (_candidate: unknown) => undefined);
   onicecandidate: ((event: { candidate: unknown }) => void) | null = null;
   ontrack: ((event: { track: MediaTrackLike; streams?: MediaStreamLike[] }) => void) | null = null;
   onconnectionstatechange: ((event: unknown) => void) | null = null;
@@ -123,6 +124,7 @@ interface SentSignal {
 function makeHarness(
   ownHex = 'aa'.repeat(16),
   gumOverride?: (constraints: unknown) => Promise<FakeStream>,
+  opts?: { onPcCreated?: (pc: FakePC) => void },
 ) {
   const pcs: FakePC[] = [];
   const sent: SentSignal[] = [];
@@ -176,6 +178,7 @@ function makeHarness(
       capturedIce = iceServers;
       const pc = new FakePC();
       pcs.push(pc);
+      opts?.onPcCreated?.(pc);
       return pc;
     },
     callbacks: {
@@ -426,6 +429,208 @@ describe('CallManager ICE restart + toggles', () => {
     expect(h.manager.snapshot?.usingTurn).toBe(false);
     expect(h.manager.snapshot?.rttMs).toBe(42);
     expect(h.manager.snapshot?.quality).toBe('excellent');
+  });
+});
+
+describe('ICE candidate plumbing (real-browser regression)', () => {
+  const cand = (host: string) => ({ candidate: `candidate:${host}`, sdpMid: '0', sdpMLineIndex: 0 });
+
+  it('callee queues ICE arriving while ringing and applies it after accept', async () => {
+    const h = makeHarness();
+    await h.manager.handleSignal(incomingWire(PEER_BB, {
+      action: 'call-offer', callId: CALL_ID, video: false, sdp: { type: 'offer', sdp: 'remote-offer' },
+    }));
+    // Caller trickles all candidates long before the callee accepts:
+    // no PC exists yet, and real browsers would discard these.
+    await h.manager.handleSignal(incomingWire(PEER_BB, { action: 'call-ice', callId: CALL_ID, candidate: cand('a1') }));
+    await h.manager.handleSignal(incomingWire(PEER_BB, { action: 'call-ice', callId: CALL_ID, candidate: cand('a2') }));
+    await h.manager.acceptCall(false);
+    await flush();
+    const pc = h.pcs[0] as FakePC;
+    expect(pc.addIceCandidate).toHaveBeenCalledTimes(2);
+    expect(pc.addIceCandidate.mock.calls[0]?.[0]).toEqual(cand('a1'));
+    expect(pc.addIceCandidate.mock.calls[1]?.[0]).toEqual(cand('a2'));
+  });
+
+  it('caller queues ICE arriving before the answer, applies after setRemoteDescription', async () => {
+    const h = makeHarness();
+    const snap = await h.manager.startCall(PEER_BB, { video: false });
+    const pc = h.pcs[0] as FakePC;
+    await h.manager.handleSignal(incomingWire(PEER_BB, { action: 'call-ice', callId: snap.callId, candidate: cand('b1') }));
+    // Before the answer: must NOT be applied yet (real browsers throw).
+    expect(pc.addIceCandidate).not.toHaveBeenCalled();
+    await h.manager.handleSignal(incomingWire(PEER_BB, { action: 'call-answer', callId: snap.callId, sdp: { type: 'answer', sdp: 'remote' } }));
+    await flush();
+    expect(pc.addIceCandidate).toHaveBeenCalledTimes(1);
+    expect(pc.addIceCandidate.mock.calls[0]?.[0]).toEqual(cand('b1'));
+    expect(h.manager.state).toBe('connecting');
+  });
+
+  it('outbound ICE gathered during setLocalDescription cannot overtake the offer', async () => {
+    const h = makeHarness('aa'.repeat(16), undefined, {
+      onPcCreated: (pc) => {
+        const original = pc.setLocalDescription.bind(pc);
+        pc.setLocalDescription = async (description?: unknown) => {
+          await original(description);
+          // Real gathering can fire synchronously inside setLocalDescription.
+          pc.onicecandidate?.({ candidate: cand('early') });
+        };
+      },
+    });
+    await h.manager.startCall(PEER_BB, { video: false });
+    await flush();
+    const actions = h.sent.map((s) => s.message['action']);
+    const offerIdx = actions.indexOf('call-offer');
+    const iceIdx = actions.indexOf('call-ice');
+    expect(offerIdx).toBeGreaterThanOrEqual(0);
+    expect(iceIdx).toBeGreaterThan(offerIdx);
+  });
+
+  it('connect watchdog ends a stuck connecting call as failed', async () => {
+    const h = makeHarness();
+    await h.manager.handleSignal(incomingWire(PEER_BB, {
+      action: 'call-offer', callId: CALL_ID, video: false, sdp: { type: 'offer', sdp: 'remote-offer' },
+    }));
+    await h.manager.acceptCall(false);
+    await flush();
+    expect(h.manager.state).toBe('connecting');
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flush();
+    expect(h.manager.state).toBe('idle');
+    expect(h.snapshots.some((s) => s.state === 'ended' && s.endReason === 'failed')).toBe(true);
+    expect(h.pcs[0]?.closed).toBe(true);
+  });
+
+  it('renegotiation offer while still connecting is answered, not ignored', async () => {
+    const h = makeHarness();
+    await h.manager.handleSignal(incomingWire(PEER_BB, {
+      action: 'call-offer', callId: CALL_ID, video: false, sdp: { type: 'offer', sdp: 'remote-offer' },
+    }));
+    await h.manager.acceptCall(false);
+    await flush();
+    expect(h.manager.state).toBe('connecting');
+    h.sent.length = 0;
+    await h.manager.handleSignal(incomingWire(PEER_BB, {
+      action: 'call-offer', callId: CALL_ID, video: true, sdp: { type: 'offer', sdp: 'restart-offer' }, update: true, iceRestart: true,
+    }));
+    await flush();
+    expect(h.sent.filter((s) => s.message['action'] === 'call-answer')).toHaveLength(1);
+  });
+
+  it('duplicate answer is ignored (remote description set once)', async () => {
+    const h = makeHarness();
+    const snap = await h.manager.startCall(PEER_BB, { video: false });
+    const pc = h.pcs[0] as FakePC;
+    const spy = vi.spyOn(pc, 'setRemoteDescription');
+    const answer = { action: 'call-answer', callId: snap.callId, sdp: { type: 'answer', sdp: 'remote' } };
+    await h.manager.handleSignal(incomingWire(PEER_BB, answer));
+    await h.manager.handleSignal(incomingWire(PEER_BB, answer));
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('call failure reasons + undeliverable offers (Fix 1)', () => {
+  it('describeCallFailure maps errors to human reasons', () => {
+    const named = (name: string, message: string): Error => Object.assign(new Error(message), { name });
+    expect(describeCallFailure(named('NotAllowedError', 'Permission denied'))).toBe('Camera/mic permission denied');
+    expect(describeCallFailure(named('NotFoundError', 'Requested device not found'))).toBe('No camera or microphone found');
+    expect(describeCallFailure(named('NotReadableError', 'Could not be read'))).toBe('Camera/mic is busy');
+    expect(describeCallFailure(new Error('transport not connected'))).toBe('Relay not connected');
+    expect(describeCallFailure(new Error('unknown device'))).toBe('Peer offline');
+    expect(describeCallFailure(new Error('prekey fetch timed out'))).toBe('Peer offline');
+    expect(describeCallFailure(new Error('Failed to set ICE'))).toBe('NAT/ICE connection failed — configure TURN');
+  });
+
+  it('relay UNKNOWN_DEVICE for the offer fails fast as Peer offline', async () => {
+    const h = makeHarness();
+    await h.manager.startCall(PEER_BB, { video: false });
+    await flush();
+    expect(h.manager.state).toBe('outgoing-ringing');
+    // Uncorrelated error: ignored.
+    expect(h.manager.handleSignalError('00'.repeat(16))).toBe(false);
+    expect(h.manager.state).toBe('outgoing-ringing');
+    // The harness transport returns this constant MsgID for every signal.
+    expect(h.manager.handleSignalError('42'.repeat(16))).toBe(true);
+    expect(h.manager.state).toBe('idle');
+    const ended = h.snapshots.find((s) => s.state === 'ended');
+    expect(ended?.endReason).toBe('failed');
+    expect(ended?.failureReason).toBe('Peer offline');
+  });
+
+  it('two-manager loopback call works with UserID !== DeviceID (Prompt 09 identities)', async () => {
+    // Prompt 09: each account has a long-term UserID distinct from every
+    // per-device DeviceID. Signaling must be addressed by DEVICE id.
+    const USER_B = 'ee'.repeat(16);
+    const DEVICE_A = 'aa'.repeat(16);
+    const DEVICE_B = 'bb'.repeat(16);
+    expect(USER_B).not.toBe(DEVICE_B);
+
+    const pcsA: FakePC[] = [];
+    const pcsB: FakePC[] = [];
+    let msgCounter = 0;
+    const nextMsgId = (): string => (++msgCounter).toString(16).padStart(32, '0');
+    let managerA!: CallManager;
+    let managerB!: CallManager;
+    const makeDevice = (ownHex: string, pcs: FakePC[], getOther: () => CallManager): CallManager =>
+      new CallManager({
+        ownDeviceIdHex: ownHex,
+        userAgent: 'Mozilla Android Mobile',
+        screenWidth: 400,
+        signaling: {
+          encryptSignal: async (_peer, pt) => pt.slice(),
+          decryptSignal: async (_peer, outer) => outer.slice(),
+        },
+        transport: {
+          sendRtcSignal: (_peer, _subtype, payload) => {
+            void getOther().handleSignal(payload.slice());
+            return nextMsgId();
+          },
+          requestRtcConfig: async (): Promise<RtcConfigPayload> => ({
+            servers: [{ url: 'stun:stun.l.google.com:19302', username: '', credential: '' }],
+            ttlSeconds: 43200,
+            isRequest: false,
+          }),
+        },
+        mediaDevices: {
+          getUserMedia: async (constraints) => {
+            const c = constraints as { audio?: unknown; video?: unknown };
+            const tracks: FakeTrack[] = [];
+            if (c.audio) tracks.push(new FakeTrack('audio'));
+            if (c.video) tracks.push(new FakeTrack('video'));
+            return new FakeStream(tracks);
+          },
+        },
+        peerConnectionFactory: () => {
+          const pc = new FakePC();
+          pcs.push(pc);
+          return pc;
+        },
+        callbacks: { onChange: () => undefined, onLocalStream: () => undefined, onRemoteStream: () => undefined },
+      });
+    managerA = makeDevice(DEVICE_A, pcsA, () => managerB);
+    managerB = makeDevice(DEVICE_B, pcsB, () => managerA);
+
+    await managerA.startCall(DEVICE_B, { video: true, peerName: 'Bee (user ee…)' });
+    await flush();
+    // Callee rings addressed by DEVICE id and recognises the caller device.
+    expect(managerB.state).toBe('incoming-ringing');
+    expect(managerB.snapshot?.peerHex).toBe(DEVICE_A);
+    expect(managerB.snapshot?.peerHex).not.toBe(USER_B);
+
+    // Early ICE from the caller (before accept) must survive via the queue.
+    pcsA[0]?.onicecandidate?.({ candidate: { candidate: 'candidate:early', sdpMid: '0', sdpMLineIndex: 0 } });
+    await flush();
+
+    await managerB.acceptCall(true);
+    await flush();
+    expect(managerA.state).toBe('connecting');
+    expect(pcsB[0]?.addIceCandidate).toHaveBeenCalledWith(expect.objectContaining({ candidate: 'candidate:early' }));
+
+    pcsA[0]?.fireConnected();
+    pcsB[0]?.fireConnected();
+    expect(managerA.state).toBe('active');
+    expect(managerB.state).toBe('active');
+    expect(managerA.snapshot?.failureReason).toBeUndefined();
   });
 });
 

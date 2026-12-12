@@ -10,6 +10,7 @@
   import ConversationInspector from './ConversationInspector.svelte';
   import ConversationList from './ConversationList.svelte';
   import CreateGroupModal from './CreateGroupModal.svelte';
+  import { detectInAppBrowser } from './format';
   import Icon from './icons/Icon.svelte';
   import ImageLightbox from './ImageLightbox.svelte';
   import Onboarding from './Onboarding.svelte';
@@ -22,6 +23,33 @@
   let showSettings = $state(false);
   let mobilePanel = $state<'none' | 'calls' | 'vault'>('none');
   let confirmReset = $state(false);
+  // Fix 3: restricted in-app browsers (Instagram/FB/WhatsApp/…) degrade
+  // calls, push, and durable storage — warn with a one-tap URL copy.
+  let showInAppBanner = $state(
+    typeof navigator !== 'undefined' ? detectInAppBrowser(navigator.userAgent) : false,
+  );
+
+  async function copyPageUrl(): Promise<void> {
+    const url = window.location.href;
+    try {
+      await navigator.clipboard.writeText(url);
+      return;
+    } catch {
+      // fall through to the legacy path
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = url;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    } catch {
+      // clipboard unavailable in this WebView: nothing more we can do
+    }
+  }
 
   function focusLocalSearch(): void {
     if (store.chatOpenMobile && typeof window !== 'undefined' && window.innerWidth < 768) {
@@ -152,12 +180,39 @@
 {:else if store.phase === 'onboarding'}
   <Onboarding {store} />
 {:else}
-  <!-- Responsive shell: mobile single-pane, tablet 2-pane, desktop 3-column -->
-  <div
-    class="flex h-dvh w-full min-h-0 flex-col overflow-hidden bg-surface text-on-surface md:grid md:grid-cols-[300px_minmax(0,1fr)] {store.inspectorOpen
-      ? 'xl:grid-cols-[300px_minmax(0,1fr)_300px]'
-      : 'xl:grid-cols-[300px_minmax(0,1fr)]'}"
-  >
+  <div class="flex h-dvh w-full min-h-0 flex-col overflow-hidden bg-surface">
+    {#if showInAppBanner}
+      <div
+        class="flex shrink-0 items-center gap-sm border-b border-outline bg-warning-container px-md py-xs text-on-warning-container"
+        style="padding-top: max(env(safe-area-inset-top), 4px)"
+        role="status"
+      >
+        <p class="min-w-0 flex-1 font-body text-body-sm">
+          Opened inside an in-app browser — tap ⋮ → Open in Chrome/Safari for calls, notifications, and permanent vault storage.
+        </p>
+        <button
+          type="button"
+          onclick={() => void copyPageUrl()}
+          class="inline-flex h-8 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-elevated px-sm font-label text-label-sm text-on-surface active:scale-95"
+        >
+          Copy URL
+        </button>
+        <button
+          type="button"
+          aria-label="Dismiss in-app browser banner"
+          onclick={() => (showInAppBanner = false)}
+          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-on-warning-container active:scale-95"
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+    {/if}
+    <!-- Responsive shell: mobile single-pane, tablet 2-pane, desktop 3-column -->
+    <div
+      class="flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-surface text-on-surface md:grid md:grid-cols-[300px_minmax(0,1fr)] {store.inspectorOpen
+        ? 'xl:grid-cols-[300px_minmax(0,1fr)_300px]'
+        : 'xl:grid-cols-[300px_minmax(0,1fr)]'}"
+    >
     <aside
       class="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden bg-surface md:w-auto md:border-r md:border-outline-desktop md:bg-surface-sidebar {store.chatOpenMobile
         ? 'hidden md:flex'
@@ -219,6 +274,7 @@
         />
       </aside>
     {/if}
+    </div>
   </div>
 
   {#if store.errorMessage !== null}

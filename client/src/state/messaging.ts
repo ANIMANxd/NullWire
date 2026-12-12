@@ -352,6 +352,61 @@ export class MessagingService {
     return peer?.hasSession ?? false;
   }
 
+  /**
+   * Ordered call-target DeviceIDs for a direct peer (Fix 1): the
+   * conversation's primary device plus every other certified,
+   * non-revoked device of that user — devices we already hold a ratchet
+   * session with first (primary first among those), then the rest.
+   * Callers must pass a DEVICE id (never a UserID): a UserID here simply
+   * yields no session/bundle match and the real devices still follow.
+   */
+  async resolveCallTargetDeviceIds(
+    primaryDeviceIdHex: string,
+    userIdHex?: string | null,
+  ): Promise<string[]> {
+    const directory = await this.loadDirectory().catch(() => null);
+    const primary = primaryDeviceIdHex.toLowerCase();
+    const userId = (userIdHex ?? (directory !== null ? this.resolveUserForDevice(primary, directory) : primary)).toLowerCase();
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (deviceIdHex: string): void => {
+      const d = deviceIdHex.toLowerCase();
+      if (d.length === 0 || seen.has(d)) return;
+      seen.add(d);
+      candidates.push(d);
+    };
+    pushCandidate(primary);
+    if (directory !== null) {
+      for (const d of this.devicesForUser(userId, directory)) pushCandidate(d);
+    }
+    const own = directory !== null ? this.ownDeviceIds(directory) : new Set<string>();
+    if (this.ownDeviceIdHex !== null) own.add(this.ownDeviceIdHex.toLowerCase());
+    const reachable = candidates.filter((d) => !own.has(d));
+    const ordered = reachable.length > 0 ? reachable : candidates;
+    const withSession: string[] = [];
+    const withoutSession: string[] = [];
+    for (const d of ordered) {
+      const has = await this.hasSession(d).catch(() => false);
+      (has ? withSession : withoutSession).push(d);
+    }
+    return [...withSession, ...withoutSession];
+  }
+
+  /**
+   * Try to establish (or reuse) a ratchet session with a call target
+   * device. Returns false when the device has no fetchable prekey
+   * bundle (offline since relay restart / unknown device) so callers
+   * can fall through to the peer's other devices.
+   */
+  async tryEnsureCallSession(peerDeviceIdHex: string): Promise<boolean> {
+    try {
+      await this.ensureSession(peerDeviceIdHex.toLowerCase());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   // --- directory resolution (Prompt 09) ---------------------------------------
 
   private async loadDirectory(): Promise<DeviceDirectoryView> {

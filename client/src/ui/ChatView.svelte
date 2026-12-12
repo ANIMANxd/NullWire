@@ -154,6 +154,8 @@
     if (el === null) return true;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     isNearBottom = distance < 120;
+    // Fix 4: within 60px of the bottom there is nothing unread below.
+    if (distance < 60) unreadBelow = 0;
     if (isNearBottom) unreadBelow = 0;
     return isNearBottom;
   }
@@ -390,7 +392,14 @@
       const reply = replyToMsg;
       draft = '';
       replyToMsg = null;
+      unreadBelow = 0;
       void store.sendText(text, reply !== null ? { replyToId: reply.id } : undefined);
+      // Fix 2: keep the soft keyboard up for the next message — refocus
+      // the textarea (never disabled) and reset its auto-height.
+      void tick().then(() => {
+        autoGrowTextarea();
+        textareaEl?.focus({ preventScroll: true });
+      });
       return;
     }
     sendPastedImage();
@@ -841,6 +850,8 @@
             <button
               type="submit"
               aria-label="Send encrypted message"
+              onpointerdown={(e) => e.preventDefault()}
+              onmousedown={(e) => e.preventDefault()}
               class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-primary bg-primary text-on-primary transition-colors duration-state-change ease-state-change active:scale-95"
             >
               <Icon name="send" size={20} />

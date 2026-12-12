@@ -162,21 +162,12 @@
   </section>
 
   <!-- Desktop pinned mini status: short local copy + full relay status -->
-  <footer class="hidden shrink-0 flex-col gap-[2px] border-t border-outline-desktop bg-surface-sidebar px-md py-sm md:flex">
-    <div class="flex items-center gap-xs">
-      <Icon name="lock" size={14} class="shrink-0 text-primary" />
-      <span class="min-w-0 flex-1 truncate font-mono text-mono-sm text-on-surface-muted">
-        Zero-disk • Encrypted locally
-      </span>
-    </div>
-    <span class="ml-[22px] shrink-0 font-mono text-mono-sm text-on-surface-muted tabular-nums" title="Relay status">
-      {store.isConnected
-        ? store.rttMs !== null
-          ? `RELAY • ${Math.round(store.rttMs)}ms`
-          : 'RELAY'
-        : store.connection === 'connecting' || store.connection === 'authenticating'
-          ? 'CONNECTING'
-          : 'OFFLINE'}
+  <!-- Relay/Latency status lives in the header pill above; the footer
+       carries only the local-storage line so nothing truncates (Fix 4). -->
+  <footer class="hidden shrink-0 items-center gap-xs border-t border-outline-desktop bg-surface-sidebar px-md py-md md:flex">
+    <Icon name="lock" size={14} class="shrink-0 text-primary" />
+    <span class="min-w-0 flex-1 truncate font-mono text-mono-sm whitespace-nowrap text-on-surface-muted">
+      Zero-disk • Encrypted locally
     </span>
   </footer>
 

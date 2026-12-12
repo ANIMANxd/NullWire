@@ -537,3 +537,72 @@ Client: `src/storage/{backend,db,keyVault,mediaStore}.ts`, `src/workers/{vaultSe
 - **Sidebar footer truncation:** the single-row desktop footer (`Zero-disk • Encrypted locally` + full `RELAY • NNNms`) squeezed the local-storage copy mid-word at 300px (`Encrypted l..`). Footer is now two stacked rows (local copy on its own line, relay status indented beneath it) so neither truncates.
 - **Composer vertical alignment:** the textarea pill was shorter (~34px) than the 40px paperclip/mic buttons in the bottom-aligned composer row, making the icons sit slightly high. The pill container now has `min-h-10` so all three align flush at single-line height (multiline growth still bottom-aligns the buttons). Verified: `pnpm typecheck` 0 errors/0 warnings.
 - **Composer size on phones (follow-up screenshot):** on Android Chrome the pill still read as a small, squished strip (token `py-xs` = 4px, 13px text). The composer is now a proper 44px touch row: pill `min-h-[44px]` + `py-2`, textarea **16px/24px** text (also prevents mobile focus auto-zoom), paperclip/send/mic buttons `h-11 w-11`, auto-grow cap updated to 120px (5×24px). Verified: `pnpm typecheck` 0 errors/0 warnings. (Note: tunnel-served builds update via service-worker precache — reload twice after deploying to pick up the new bundle.)
+
+## Post-Milestone-12 Fix — Calls Stuck on "Connecting" (ICE Candidate Plumbing)
+
+**Date:** 2026-12-12 · **Status:** Fixed and verified end-to-end in real Chrome (voice + video). Client-only (`callManager.ts` + tests); no server/protocol changes.
+
+### Root cause
+
+Real `RTCPeerConnection`s had no usable ICE connectivity path, in both directions (the fake-PC unit tests accepted candidates at any time, masking both):
+
+1. **Inbound candidates discarded:** trickle candidates arriving before the callee accepts (no PC yet — `call.pc?.addIceCandidate` no-op) or before the caller applies the answer (`addIceCandidate` throws `InvalidStateError` pre-remote-description, caught and dropped) were lost. Most candidates arrive in exactly those windows.
+2. **Outbound candidates overtook the offer:** candidates gathered during `setLocalDescription(offer)` were encrypted/sent concurrently and could precede the offer frame on the wire (session-lock enqueue order), so the peer dropped them as unknown-call.
+
+Both sides therefore reached `connecting` (answer exchanged) but never `connected`; the caller eventually logged `failed` via ring timeout.
+
+### Fix (`client/src/rtc/callManager.ts`)
+
+- **Inbound queue:** `pendingIceCandidates` per call — candidates arriving before PC/remote-description are queued (cap 128) and flushed in order after `setRemoteDescription` succeeds (accept, answer, renegotiation).
+- **Outbound gate:** candidates are held in `outboundIceQueue` until the initial offer/answer signal has been sent (`signalingReady`), then flushed in order; re-armed during ICE-restart offers.
+- **Connect watchdog:** entering `connecting` starts a 30s timer (`CONNECT_TIMEOUT_MS`, injectable) — expiry ends the call as `failed` (notifying the peer) instead of spinning forever; cleared on `connected`/cleanup.
+- **Renegotiation while connecting** (ICE-restart/video-upgrade before first connect) is now answered instead of ignored; **duplicate answers** are ignored (remote description set once); failed `setRemoteDescription` on answer/accept ends the call as `failed` rather than stranding the UI on CONNECTING….
+
+### Regression tests (6 new, `callManager.test.ts` → 19/19)
+
+Callee pre-accept queue→flush order; caller pre-answer queue→flush; outbound ICE gathered inside `setLocalDescription` cannot precede the offer; 30s connect watchdog ends stuck calls as `failed`; renegotiation-while-connecting is answered; duplicate answer applied once.
+
+### Verification (actually run)
+
+- `pnpm typecheck` → 0 errors/0 warnings; `pnpm test` → **PASS 271/271**; `pnpm build` → PASS (initial JS 375.42 kB raw / **102.27 kB gzip**, CSS 10.36 kB gzip, SW precache 28 entries).
+- **Go (unchanged, re-verified):** `go vet ./... && go test -count=1 ./...` → PASS all packages; `gofmt -l` clean.
+- **Real Chrome E2E (built relay + `client/dist`, two origins/identities, synthetic media via patched `getUserMedia` — canvas video + oscillator audio):** voice call Alice→Bob accepted on Bob: both sides left CONNECTING, timers ran (`00:05`), quality pill `P2P • 0–1ms • VOICE`; hangup from Alice produced `Voice call • 00:13` chat pills + list previews on **both** devices and a Calls-tab entry `Outgoing • 00:13` (completed, not failed). Video call Alice→Bob accepted as video: both sides `P2P • 1–8ms • 480p` with running timers; hangup from Bob produced `Video call • 00:10` pill/preview on Alice. No stuck-CONNECTING or failed logs in either direction.
+- **Audits (grep):** zero `console.*` additions; signaling remains ratchet-encrypted inside the vault worker (candidate queueing is main-thread orchestration only, no crypto moved); no protocol/server changes.
+
+## Milestone 13 — Multi-User Field Bugfix: Instant Call Failures (Prompt 09 IDs), Keyboard Retention, In-App-Browser Banner
+
+**Date:** 2026-12-13 · **Status:** Complete. All verification passes including real-Chrome E2E for the offline-peer and permission-denied failure paths.
+
+### Fix 1 (P0) — exact root cause of instant call failures after Prompt 09
+
+`ChatStore.startCallWith` passed the conversation id straight to `CallManager.startCall` as the signal target, and `CallManager` addressed exactly that one id. After Prompt 09 split **UserID ≠ DeviceID**, that breaks in two ways: (a) when the resolved conversation/contact id is the peer's **UserID** (or a primary device that has no fetchable prekey bundle on this relay process), `messaging.encryptOuter → ensureSession → fetchPreKeyBundle` rejects instantly (`unknown device`), `startCall`'s catch ends the call as `failed` before any ringing — the `<1s` "Video/Voice call failed" pill; (b) when the addressed **primary device is offline** (friend online on a linked secondary), the offer is undeliverable — the relay's correlated `UNKNOWN_DEVICE` ERROR was routed only to file transfers, so the caller-rang a full 45s timeout. Messaging masked both because text fan-out tries every device and tolerates per-device failure; calls had no resolution or retry at all, and no human-readable failure reason anywhere.
+
+Fixes:
+- **Device resolution** (`MessagingService.resolveCallTargetDeviceIds`): candidates = primary device + all certified non-revoked devices of the peer user (directory), own devices excluded, **session-having devices first (primary first among them)** — signals are only ever addressed to real DeviceIDs, never UserIDs; `tryEnsureCallSession` probes each candidate (existing session wins; otherwise first fetchable bundle).
+- **Clean multi-device ringing:** if the chosen device's offer proves undeliverable (relay `UNKNOWN_DEVICE` correlated via `CallManager.handleSignalError` on the offer MsgID), that attempt ends as `Peer offline` **without logging a pill** and the next candidate device rings instead.
+- **Human-readable reasons:** `CallManager.describeCallFailure` maps setup failures to `Camera/mic permission denied`, `No camera or microphone found`, `Camera/mic is busy`, `Relay not connected`, `Peer offline`, `NAT/ICE connection failed — configure TURN`; carried on `CallSnapshot.failureReason`, rendered in the ended card, suffixed into the chat pill (`Video call failed — Peer offline`), and used for the toast. Pre-snapshot failures (e.g. `getUserMedia` denial) record exactly one failed pill/log via `ChatStore.recordFailedCallPill` (no double-logging when the manager already emitted).
+- **Callee recognition:** incoming-call display name resolves signaling device → directory UserID → conversation/contact (`titleForPeerDevice`), so a call from a linked secondary shows the friend's name, not a hex id; call-log titles use the same resolution.
+
+### Fix 2 — soft keyboard stays open after Send
+
+Send button now has `onpointerdown` + `onmousedown` `preventDefault` (tap never blurs the textarea on Android/iOS); the textarea is never `disabled`; after clearing the draft, focus is restored with `focus({ preventScroll: true })` and auto-height reset — consecutive messages can be typed without the keyboard collapsing. Verified in Chrome: message sends, draft clears, `document.activeElement` remains the textarea, peer receives.
+
+### Fix 3 — in-app-browser banner
+
+`detectInAppBrowser()` (Instagram/FBAN/FBAV/WhatsApp/Snapchat/LINE/MicroMessenger/LinkedInApp/TikTok UA tokens) drives a dismissible amber banner (`bg-warning-container … text-on-warning-container`) with the exact guidance copy and a one-tap **Copy URL** button (clipboard API with legacy fallback), rendered above the shell without breaking the `h-dvh` flex chain. Verified in Chrome under an Instagram UA (banner shown, dismiss works).
+
+### Fix 4 — visual polish
+
+- Sidebar footer: duplicate relay-status row removed (status already lives in the header pill); `Zero-disk • Encrypted locally` displays cleanly on one line.
+- Jump-to-bottom pill: `unreadBelow` now clears within **60px** of the bottom (in addition to <120px stickiness/sending/conversation-switch clearing).
+- Conversation Inspector: rename row wraps (`flex-wrap`) so input+Save+Cancel never overlap on 360–390px sheets; Peer Device section verified stacked/clean (break-all id, no horizontal overflow).
+
+### Files touched
+
+`client/src/rtc/callManager.ts` (+`describeCallFailure`, `failureReason`, `offerSignalId`, `handleSignalError`), `client/src/state/{messaging,chatStore.svelte}.ts` (resolution, retry, pill refactor, title resolution), `client/src/ui/{App,ChatView,ConversationList,ConversationInspector,CallOverlay,format}.svelte/ts`. Tests: `callManager.test.ts` (+3: reason mapping, undeliverable-offer fast-fail, two-manager loopback with UserID≠DeviceID incl. pre-accept ICE queueing), `messagingHelpers.test.ts` (+1: resolution ordering/session probing), `format.test.ts` (+2: failure-reason labels, WebView detection), plus a type fix to the FakePC mock. No server/protocol changes.
+
+### Verification (actually run)
+
+- `cd server && go vet ./... && go test -race -count=1 ./...` → **PASS** all packages (unchanged code).
+- `cd client && pnpm typecheck` → **0 errors, 0 warnings**; `pnpm test` → **PASS 276/276** (29 files); `pnpm build` → **PASS** (initial JS 382.00 kB raw / **104.00 kB gzip**, CSS 10.38 kB gzip, SW precache 28 entries).
+- **Real Chrome E2E** (rebuilt relay serving `client/dist`, two identities, synthetic media): normal voice call still connects (`P2P • 0ms • VOICE`, timer running) and logs completed; **Bob tab closed (peer offline) → Alice's call fails fast with pill `Voice call failed — Peer offline` + ended card reason (no 45s ring)**; **patched `getUserMedia` denial → pill + toast `Camera/mic permission denied`**; send-button tap keeps textarea focused with message delivered; Instagram UA shows the amber banner (dismissible); footer single-line confirmed in-page. (Two fake-media calls from the previous sprint remain the connected-call proof; this session's normal call reconfirmed it on the new bundle.)

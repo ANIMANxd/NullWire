@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   callEventLabel,
+  detectInAppBrowser,
   formatBubbleTime,
   formatBytes,
   formatCallDurationSec,
@@ -92,6 +93,22 @@ describe('chat formatting helpers', () => {
     expect(callEventLabel({ mediaType: 'video', direction: 'incoming', outcome: 'declined', durationSec: 0 })).toBe('Declined video call');
     expect(callEventLabel({ mediaType: 'voice', direction: 'outgoing', outcome: 'declined', durationSec: 0 })).toBe('Voice call declined');
     expect(callEventLabel({ mediaType: 'voice', direction: 'outgoing', outcome: 'failed', durationSec: 0 })).toBe('Voice call failed');
+    expect(
+      callEventLabel({ mediaType: 'video', direction: 'outgoing', outcome: 'failed', durationSec: 0, failureReason: 'Peer offline' }),
+    ).toBe('Video call failed — Peer offline');
+    expect(
+      callEventLabel({ mediaType: 'voice', direction: 'outgoing', outcome: 'failed', durationSec: 0, failureReason: 'Camera/mic permission denied' }),
+    ).toBe('Voice call failed — Camera/mic permission denied');
+  });
+
+  it('detectInAppBrowser flags restricted WebViews, not regular browsers', () => {
+    expect(detectInAppBrowser('Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Instagram 320.0.0.0 (iPhone12,1; iOS 17_0)')).toBe(true);
+    expect(detectInAppBrowser('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 FBAN/FBIOS;FBAV/430.0.0')).toBe(true);
+    expect(detectInAppBrowser('Mozilla/5.0 (Linux; Android 14) WhatsApp/2.24')).toBe(true);
+    expect(detectInAppBrowser('Mozilla/5.0 (iPhone) MicroMessenger/8.0.40')).toBe(true);
+    expect(detectInAppBrowser('Mozilla/5.0 (Linux; Android 14; Pixel) AppleWebKit/537.36 Chrome/126 Mobile Safari/537.36')).toBe(false);
+    expect(detectInAppBrowser('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) AppleWebKit/605.1.15 Safari/604.1')).toBe(false);
+    expect(detectInAppBrowser('Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/126 Safari/537.36')).toBe(false);
   });
 
   it('payloadText extracts {text} and plain strings', () => {

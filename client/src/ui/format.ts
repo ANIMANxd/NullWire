@@ -102,6 +102,7 @@ export function callEventLabel(input: {
   direction: 'outgoing' | 'incoming';
   outcome: 'completed' | 'missed' | 'declined' | 'failed';
   durationSec: number;
+  failureReason?: string;
 }): string {
   const kind = input.mediaType === 'video' ? 'Video' : 'Voice';
   switch (input.outcome) {
@@ -112,8 +113,19 @@ export function callEventLabel(input: {
     case 'declined':
       return input.direction === 'incoming' ? `Declined ${kind.toLowerCase()} call` : `${kind} call declined`;
     case 'failed':
-      return `${kind} call failed`;
+      return input.failureReason !== undefined && input.failureReason.length > 0
+        ? `${kind} call failed — ${input.failureReason}`
+        : `${kind} call failed`;
   }
+}
+
+/**
+ * Restricted in-app-browser (WebView) detection (Fix 3): Instagram /
+ * Facebook / WhatsApp / Snapchat / LINE / WeChat / LinkedIn / TikTok
+ * WebViews block or degrade WebRTC calls, push, and durable storage.
+ */
+export function detectInAppBrowser(userAgent: string): boolean {
+  return /(Instagram|FBAN|FBAV|WhatsApp|Snapchat|MicroMessenger|LinkedInApp|TikTok|\bLine\/)/i.test(userAgent);
 }
 
 /** Compact one-line preview of a message for reply quotes / bars. */

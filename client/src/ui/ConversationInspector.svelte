@@ -254,7 +254,7 @@
       <div class="flex flex-col gap-sm rounded-md border border-outline bg-surface-elevated p-md">
         <span class="min-w-0 truncate font-title text-title-md text-on-surface">{active?.title ?? '—'}</span>
         {#if editingName}
-          <div class="flex items-center gap-xs">
+          <div class="flex flex-wrap items-center gap-xs">
             <input
               type="text"
               aria-label="New contact name"

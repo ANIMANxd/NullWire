@@ -42,6 +42,33 @@ export interface CallSnapshot {
   rttMs: number | null;
   quality: CallQuality;
   audioOutputId: string;
+  /** Human-readable failure reason when state is 'ended' (Fix 1). */
+  failureReason?: string;
+}
+
+/** Map a call-setup/ICE failure to a concise non-secret human reason (Fix 1). */
+export function describeCallFailure(error: unknown): string {
+  const name = error instanceof Error ? error.name : '';
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (name === 'NotAllowedError' || /permission denied|not allowed/i.test(message)) {
+    return 'Camera/mic permission denied';
+  }
+  if (name === 'NotFoundError' || /no camera|no microphone|requested device not found|devices not found/i.test(message)) {
+    return 'No camera or microphone found';
+  }
+  if (name === 'NotReadableError' || /could not be read|device.*busy/i.test(message)) {
+    return 'Camera/mic is busy';
+  }
+  if (/transport not connected|not connected|socket.*closed/i.test(message)) {
+    return 'Relay not connected';
+  }
+  if (/unknown device|prekey fetch|invalid prekey bundle|no session|session not found|unable to unlock/i.test(message)) {
+    return 'Peer offline';
+  }
+  if (/ice|RTCPeerConnection|createOffer|setLocalDescription|setRemoteDescription/i.test(message)) {
+    return 'NAT/ICE connection failed — configure TURN';
+  }
+  return 'Call could not be set up';
 }
 
 export interface MediaTrackLike {
@@ -125,9 +152,11 @@ export interface CallManagerDeps {
   userAgent?: string;
   screenWidth?: number;
   ringTimeoutMs?: number;
+  connectTimeoutMs?: number;
 }
 
 export const RING_TIMEOUT_MS = 45_000;
+export const CONNECT_TIMEOUT_MS = 30_000;
 export const VIDEO_MAX_BITRATE_BPS = 600_000;
 export const AUDIO_MAX_BITRATE_BPS = 32_000;
 
@@ -161,9 +190,22 @@ interface ActiveCall {
   remoteStream?: MediaStreamLike;
   pendingOfferSdp?: unknown;
   ringTimer?: ReturnType<typeof setTimeout>;
+  connectTimer?: ReturnType<typeof setTimeout>;
   statsTimer?: ReturnType<typeof setInterval>;
   restartingIce: boolean;
   ended: boolean;
+  // ICE candidate plumbing (real browsers reject/discard candidates that
+  // arrive before a remote description exists, and trickle gathered
+  // during setLocalDescription can overtake the offer/answer signal):
+  remoteDescriptionSet: boolean;
+  /** Inbound candidates waiting for pc + remote description. */
+  pendingIceCandidates: unknown[];
+  /** Outbound candidates held until the initial offer/answer is sent. */
+  outboundIceQueue: unknown[];
+  /** True once the initial offer/answer signal has been sent. */
+  signalingReady: boolean;
+  /** MsgID hex of the in-flight offer signal (relay UNKNOWN_DEVICE correlation). */
+  offerSignalId: string | null;
 }
 
 function defaultRandomBytes(n: number): Uint8Array {
@@ -262,6 +304,75 @@ export class CallManager {
     return this.deps.transport.sendRtcSignal(peerHex, subtype, wire);
   }
 
+  // --- ICE candidate plumbing -------------------------------------------------
+  // Real RTCPeerConnections throw InvalidStateError from addIceCandidate
+  // before a remote description is set, and candidates gathered during
+  // setLocalDescription can be encrypted/sent BEFORE the offer/answer
+  // that must precede them. Both directions are therefore queued and
+  // flushed in order at the right moment (Bug: stuck "connecting").
+
+  private queueOrSendIce(call: ActiveCall, candidate: unknown): void {
+    if (candidate === null || candidate === undefined || call.ended) return;
+    if (!call.signalingReady) {
+      if (call.outboundIceQueue.length < 128) call.outboundIceQueue.push(candidate);
+      return;
+    }
+    void this.sendSignal(
+      call.snapshot.peerHex,
+      { action: 'call-ice', callId: call.snapshot.callId, candidate },
+      RtcSignalSubtype.IceCandidate,
+    ).catch(() => undefined);
+  }
+
+  /** Open the outbound gate (initial offer/answer sent) and flush held candidates in order. */
+  private flushOutboundIce(call: ActiveCall): void {
+    call.signalingReady = true;
+    const queued = call.outboundIceQueue.splice(0, call.outboundIceQueue.length);
+    for (const candidate of queued) {
+      void this.sendSignal(
+        call.snapshot.peerHex,
+        { action: 'call-ice', callId: call.snapshot.callId, candidate },
+        RtcSignalSubtype.IceCandidate,
+      ).catch(() => undefined);
+    }
+  }
+
+  private async addRemoteIce(call: ActiveCall, candidate: unknown): Promise<void> {
+    if (candidate === null || candidate === undefined || call.ended) return;
+    if (call.pc === undefined || !call.remoteDescriptionSet) {
+      if (call.pendingIceCandidates.length < 128) call.pendingIceCandidates.push(candidate);
+      return;
+    }
+    await call.pc.addIceCandidate?.(candidate).catch(() => undefined);
+  }
+
+  private async flushPendingIce(call: ActiveCall): Promise<void> {
+    if (call.pc === undefined || !call.remoteDescriptionSet) return;
+    const queued = call.pendingIceCandidates.splice(0, call.pendingIceCandidates.length);
+    for (const candidate of queued) {
+      await call.pc.addIceCandidate?.(candidate).catch(() => undefined);
+    }
+  }
+
+  /** Watchdog: a call stuck in `connecting` (no ICE connectivity) ends as failed instead of spinning forever. */
+  private startConnectTimer(call: ActiveCall): void {
+    this.clearConnectTimer(call);
+    const timeoutMs = this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+    call.connectTimer = setTimeout(() => {
+      call.connectTimer = undefined;
+      if (!call.ended && call.snapshot.state === 'connecting' && this.current === call) {
+        this.endCall('failed', { notify: true, failureReason: 'NAT/ICE connection failed — configure TURN' });
+      }
+    }, timeoutMs);
+  }
+
+  private clearConnectTimer(call: ActiveCall): void {
+    if (call.connectTimer !== undefined) {
+      clearTimeout(call.connectTimer);
+      call.connectTimer = undefined;
+    }
+  }
+
   private applySenderBitrates(pc: CallPeerConnectionLike, stream: MediaStreamLike): void {
     for (const track of stream.getTracks()) {
       const sender = pc.getSenders().find((s) => s.track === track);
@@ -291,14 +402,9 @@ export class CallManager {
 
   private wirePeerConnection(call: ActiveCall, pc: CallPeerConnectionLike): void {
     pc.onicecandidate = (event) => {
-      const candidate = serializeCandidate(event.candidate);
-      if (candidate !== null && !call.ended) {
-        void this.sendSignal(
-          call.snapshot.peerHex,
-          { action: 'call-ice', callId: call.snapshot.callId, candidate },
-          RtcSignalSubtype.IceCandidate,
-        ).catch(() => undefined);
-      }
+      // Queue until the initial offer/answer has been sent so candidates
+      // gathered during setLocalDescription cannot overtake it on the wire.
+      this.queueOrSendIce(call, serializeCandidate(event.candidate));
     };
     pc.ontrack = (event) => {
       const stream = event.streams?.[0] ?? call.remoteStream;
@@ -314,6 +420,7 @@ export class CallManager {
         if (call.snapshot.state !== 'active') {
           call.snapshot.startedAt = call.snapshot.startedAt ?? this.now();
           this.clearRingTimer(call);
+          this.clearConnectTimer(call);
           this.setState(call, 'active');
           this.startStatsPolling(call);
         } else {
@@ -341,17 +448,21 @@ export class CallManager {
     const state = call.snapshot.state;
     if (state !== 'active' && state !== 'connecting' && state !== 'outgoing-ringing') return;
     call.restartingIce = true;
+    // Hold candidates gathered by the restart until its offer is sent.
+    call.signalingReady = false;
     try {
       call.pc.restartIce?.();
       const offer = await call.pc.createOffer({ iceRestart: true });
       await call.pc.setLocalDescription(offer);
-      await this.sendSignal(
+      call.offerSignalId = await this.sendSignal(
         call.snapshot.peerHex,
         { action: 'call-offer', callId: call.snapshot.callId, video: call.snapshot.video, sdp: call.pc.localDescription, update: true, iceRestart: true },
         RtcSignalSubtype.Offer,
       );
+      this.flushOutboundIce(call);
+      if (call.snapshot.state === 'connecting') this.startConnectTimer(call);
     } catch {
-      this.endCall('failed', { notify: true });
+      this.endCall('failed', { notify: true, failureReason: 'NAT/ICE connection failed — configure TURN' });
     } finally {
       call.restartingIce = false;
     }
@@ -461,6 +572,9 @@ export class CallManager {
 
   private cleanupCall(call: ActiveCall): void {
     this.clearRingTimer(call);
+    this.clearConnectTimer(call);
+    call.pendingIceCandidates.length = 0;
+    call.outboundIceQueue.length = 0;
     this.stopStatsPolling(call);
     this.stopAllTracks(call.localStream);
     this.stopAllTracks(call.remoteStream);
@@ -477,12 +591,13 @@ export class CallManager {
   }
 
   /** End the current call (or no-op when idle). Emits an 'ended' snapshot. */
-  endCall(reason: string = 'hangup', options: { notify?: boolean } = {}): void {
+  endCall(reason: string = 'hangup', options: { notify?: boolean; failureReason?: string } = {}): void {
     const call = this.current;
     if (call === null || call.ended) return;
     call.ended = true;
     call.snapshot.endedAt = this.now();
     call.snapshot.endReason = reason;
+    if (options.failureReason !== undefined) call.snapshot.failureReason = options.failureReason;
     call.snapshot.state = 'ended';
     if (options.notify !== false) {
       void this.sendSignal(
@@ -519,6 +634,11 @@ export class CallManager {
       localStream: stream,
       restartingIce: false,
       ended: false,
+      remoteDescriptionSet: false,
+      pendingIceCandidates: [],
+      outboundIceQueue: [],
+      signalingReady: false,
+      offerSignalId: null,
     };
     this.current = call;
     this.deps.callbacks.onLocalStream(stream);
@@ -537,8 +657,12 @@ export class CallManager {
       if (msgId === null) {
         throw new Error('transport not connected');
       }
+      call.offerSignalId = msgId;
+      // Offer is on the wire first; candidates gathered during
+      // setLocalDescription were held and now flush in order.
+      this.flushOutboundIce(call);
     } catch (error) {
-      this.endCall('failed', { notify: false });
+      this.endCall('failed', { notify: false, failureReason: describeCallFailure(error) });
       throw error;
     }
     this.setState(call, 'outgoing-ringing');
@@ -586,14 +710,27 @@ export class CallManager {
     this.wirePeerConnection(call, pc);
     this.addLocalTracks(pc, stream as MediaStreamLike);
     this.setState(call, 'connecting');
-    await pc.setRemoteDescription(call.pendingOfferSdp);
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    await this.sendSignal(
-      call.snapshot.peerHex,
-      { action: 'call-answer', callId: call.snapshot.callId, sdp: pc.localDescription },
-      RtcSignalSubtype.Answer,
-    );
+    this.startConnectTimer(call);
+    try {
+      await pc.setRemoteDescription(call.pendingOfferSdp);
+      call.remoteDescriptionSet = true;
+      // Candidates that arrived while ringing were queued: apply them now
+      // that a remote description exists (real browsers reject earlier).
+      await this.flushPendingIce(call);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await this.sendSignal(
+        call.snapshot.peerHex,
+        { action: 'call-answer', callId: call.snapshot.callId, sdp: pc.localDescription },
+        RtcSignalSubtype.Answer,
+      );
+      this.flushOutboundIce(call);
+    } catch (error) {
+      // Never leave the UI stuck on "connecting" after a failed accept:
+      // end (and log) the call as failed, then surface the error.
+      this.endCall('failed', { notify: true, failureReason: describeCallFailure(error) });
+      throw error;
+    }
   }
 
   /** Decline a ringing incoming call. */
@@ -704,6 +841,21 @@ export class CallManager {
     this.emit(call);
   }
 
+  /**
+   * Correlate a relay ERROR frame (UNKNOWN_DEVICE) with our in-flight
+   * offer: the target device is not currently reachable, so fail the
+   * call fast with a human reason instead of ringing to timeout.
+   * Returns true when the error belonged to this call.
+   */
+  handleSignalError(msgIdHex: string): boolean {
+    const call = this.current;
+    if (call === null || call.ended || call.offerSignalId === null) return false;
+    if (call.offerSignalId.toLowerCase() !== msgIdHex.toLowerCase()) return false;
+    call.offerSignalId = null;
+    this.endCall('failed', { notify: false, failureReason: 'Peer offline' });
+    return true;
+  }
+
   /** Route an inbound RTC_SIGNAL payload (sender16 ‖ route ‖ outer). */
   async handleSignal(payloadWire: Uint8Array): Promise<void> {
     if (payloadWire.length <= 17) return;
@@ -729,9 +881,19 @@ export class CallManager {
       case 'call-answer': {
         const call = this.current;
         if (call !== null && call.snapshot.callId === message.callId && call.pc !== undefined) {
-          await call.pc.setRemoteDescription(message.sdp).catch(() => undefined);
+          if (call.remoteDescriptionSet) return; // duplicate answer: ignore
+          try {
+            await call.pc.setRemoteDescription(message.sdp);
+          } catch (error) {
+            this.endCall('failed', { notify: true, failureReason: describeCallFailure(error) });
+            return;
+          }
+          call.offerSignalId = null;
+          call.remoteDescriptionSet = true;
+          await this.flushPendingIce(call);
           if (call.snapshot.state === 'outgoing-ringing') {
             this.setState(call, 'connecting');
+            this.startConnectTimer(call);
           }
         }
         return;
@@ -739,7 +901,10 @@ export class CallManager {
       case 'call-ice': {
         const call = this.current;
         if (call !== null && call.snapshot.callId === message.callId) {
-          await call.pc?.addIceCandidate?.(message.candidate).catch(() => undefined);
+          // Queue until a PC + remote description exist (candidates
+          // trickling in while ringing / before the answer were
+          // previously discarded by real browsers — stuck "connecting").
+          await this.addRemoteIce(call, message.candidate);
         }
         return;
       }
@@ -760,18 +925,33 @@ export class CallManager {
     message: Extract<CallSignalMessage, { action: 'call-offer' }>,
   ): Promise<void> {
     const call = this.current;
-    if (call !== null && call.snapshot.state === 'active' && call.snapshot.callId === message.callId && message.update === true) {
-      // Mid-call renegotiation (video upgrade / ICE restart).
+    if (
+      call !== null &&
+      (call.snapshot.state === 'active' || call.snapshot.state === 'connecting') &&
+      call.snapshot.callId === message.callId &&
+      message.update === true
+    ) {
+      // Mid-call renegotiation (video upgrade / ICE restart). Also valid
+      // while still `connecting` (ICE restart before first connect) —
+      // previously ignored, which stranded the restarting side.
       if (call.pc !== undefined) {
-        await call.pc.setRemoteDescription(message.sdp).catch(() => undefined);
-        const answer = await call.pc.createAnswer();
-        await call.pc.setLocalDescription(answer);
-        call.snapshot.video = message.video;
-        await this.sendSignal(
-          senderHex,
-          { action: 'call-answer', callId: message.callId, sdp: call.pc.localDescription },
-          RtcSignalSubtype.Answer,
-        );
+        try {
+          await call.pc.setRemoteDescription(message.sdp);
+          call.remoteDescriptionSet = true;
+          await this.flushPendingIce(call);
+          const answer = await call.pc.createAnswer();
+          await call.pc.setLocalDescription(answer);
+          call.snapshot.video = message.video;
+          await this.sendSignal(
+            senderHex,
+            { action: 'call-answer', callId: message.callId, sdp: call.pc.localDescription },
+            RtcSignalSubtype.Answer,
+          );
+          this.flushOutboundIce(call);
+        } catch {
+          // Renegotiation failed; keep the existing call alive if it was
+          // established, the connect watchdog ends it if it never connects.
+        }
       }
       return;
     }
@@ -817,6 +997,11 @@ export class CallManager {
       pendingOfferSdp: message.sdp,
       restartingIce: false,
       ended: false,
+      remoteDescriptionSet: false,
+      pendingIceCandidates: [],
+      outboundIceQueue: [],
+      signalingReady: false,
+      offerSignalId: null,
     };
     this.current = incoming;
     this.emit(incoming);
