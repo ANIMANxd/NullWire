@@ -1,0 +1,265 @@
+/**
+ * Typed RPC client for the vault worker (Prompt 04).
+ *
+ * The UI thread holds only a narrow port ({@link VaultPort}: a real
+ * `Worker` or a test double) and sends JSON-shaped requests by id;
+ * responses resolve/reject the matching promise. No keys, SQLite, OPFS,
+ * or crypto ever run on the UI thread through this client.
+ *
+ * Transferables: {@link VaultClient.call} accepts an explicit
+ * `transfer` list forwarded to `postMessage` — pass the `ArrayBuffer`
+ * behind a `Uint8Array` param (e.g. media_put/outbox frames) for
+ * zero-copy transfer into the worker. Results containing binary data
+ * (media_get) arrive as transferred `ArrayBuffer`s where the worker
+ * sends them that way; the typed helpers normalise to `Uint8Array`.
+ */
+
+import { hexToBytes } from '../crypto/bytes';
+import type {
+  ContactRecord,
+  ConversationRecord,
+  MessageRecord,
+  OutboxRecord,
+} from '../storage/db';
+import type { PublicIdentityBundle } from './vaultService';
+
+export interface VaultPort {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
+  removeEventListener?(type: 'message', listener: (event: { data: unknown }) => void): void;
+}
+
+export interface VaultInitResult {
+  backendKind: string;
+  mediaKind: string;
+}
+
+export type OutboxClientRecord = Omit<OutboxRecord, 'frame'> & { frame: Uint8Array };
+
+interface RpcResponse {
+  id: number;
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+}
+
+interface PendingCall {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+}
+
+function toUint8Array(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) {
+    return value.slice();
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  throw new Error('vault client: unexpected binary result from worker');
+}
+
+export class VaultClient {
+  private port: VaultPort;
+  private nextId = 1;
+  private pending = new Map<number, PendingCall>();
+  private listener: (event: { data: unknown }) => void;
+  private closed = false;
+
+  constructor(port: VaultPort) {
+    this.port = port;
+    this.listener = (event) => {
+      const response = event.data as RpcResponse;
+      if (typeof response !== 'object' || response === null || typeof response.id !== 'number') {
+        return;
+      }
+      const pending = this.pending.get(response.id);
+      if (pending === undefined) {
+        return;
+      }
+      this.pending.delete(response.id);
+      if (response.ok) {
+        pending.resolve(response.result);
+      } else {
+        pending.reject(new Error(typeof response.error === 'string' ? response.error : 'vault: request failed'));
+      }
+    };
+    this.port.addEventListener('message', this.listener);
+  }
+
+  /** Generic RPC call. `transfer` buffers are moved, not copied. */
+  call<T>(method: string, params: unknown = {}, options: { transfer?: Transferable[] } = {}): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new Error('vault client: closed'));
+    }
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+      });
+      try {
+        this.port.postMessage({ id, method, params }, options.transfer);
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error('vault client: postMessage failed'));
+      }
+    });
+  }
+
+  close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.port.removeEventListener?.('message', this.listener);
+    for (const pending of this.pending.values()) {
+      pending.reject(new Error('vault client: closed'));
+    }
+    this.pending.clear();
+  }
+
+  // --- typed convenience surface --------------------------------------------------
+
+  init(params: { masterKeyHex?: string; passphrase?: string; pin?: string; create?: boolean } = {}): Promise<VaultInitResult> {
+    return this.call<VaultInitResult>('init', params);
+  }
+
+  generateIdentity(): Promise<PublicIdentityBundle> {
+    return this.call<PublicIdentityBundle>('generateIdentity', {});
+  }
+
+  loadIdentityPublic(): Promise<PublicIdentityBundle | null> {
+    return this.call<PublicIdentityBundle | null>('loadIdentityPublic', {});
+  }
+
+  putContact(input: { peerUserId: string; displayName: string; verified?: boolean; safetyNumber?: string | null }): Promise<ContactRecord> {
+    return this.call<ContactRecord>('putContact', input);
+  }
+
+  getContact(peerUserId: string): Promise<ContactRecord | null> {
+    return this.call<ContactRecord | null>('getContact', { peerUserId });
+  }
+
+  listContacts(): Promise<ContactRecord[]> {
+    return this.call<ContactRecord[]>('listContacts', {});
+  }
+
+  upsertConversation(input: {
+    id: string;
+    kind: string;
+    title?: string | null;
+    lastMessagePreview?: string | null;
+    unreadCount?: number;
+  }): Promise<ConversationRecord> {
+    return this.call<ConversationRecord>('upsertConversation', input);
+  }
+
+  listConversations(): Promise<ConversationRecord[]> {
+    return this.call<ConversationRecord[]>('listConversations', {});
+  }
+
+  putMessage(input: {
+    id: string;
+    conversationId: string;
+    senderDeviceIdHex: string;
+    createdAt: number;
+    status: string;
+    kind: string;
+    payload: unknown;
+  }): Promise<MessageRecord> {
+    return this.call<MessageRecord>('putMessage', input);
+  }
+
+  getMessagesPage(conversationId: string, beforeTs: number | null = null, limit = 30): Promise<MessageRecord[]> {
+    return this.call<MessageRecord[]>('getMessagesPage', { conversationId, beforeTs, limit });
+  }
+
+  updateMessageStatus(id: string, status: string): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('updateMessageStatus', { id, status });
+  }
+
+  async enqueueOutbox(id: string, frame: Uint8Array, conversationId: string | null = null, transfer = false): Promise<void> {
+    const params: Record<string, unknown> = { id, conversationId, frame };
+    await this.call(
+      'enqueueOutbox',
+      params,
+      transfer ? { transfer: [frame.buffer as ArrayBuffer] } : {},
+    );
+  }
+
+  async listOutbox(): Promise<OutboxClientRecord[]> {
+    const records = await this.call<Array<Omit<OutboxRecord, 'frame'> & { frameHex: string }>>('listOutbox', {});
+    return records.map((record) => ({
+      id: record.id,
+      conversationId: record.conversationId,
+      frame: hexToBytes(record.frameHex),
+      createdAt: record.createdAt,
+      attempts: record.attempts,
+      nextAttemptAt: record.nextAttemptAt,
+    }));
+  }
+
+  removeOutbox(id: string): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('removeOutbox', { id });
+  }
+
+  async mediaPut(data: Uint8Array, transfer = false): Promise<{ hashHex: string; size: number }> {
+    return this.call<{ hashHex: string; size: number }>(
+      'mediaPut',
+      { data },
+      transfer ? { transfer: [data.buffer as ArrayBuffer] } : {},
+    );
+  }
+
+  async mediaGet(hashHex: string): Promise<Uint8Array> {
+    const result = await this.call<{ data: unknown }>('mediaGet', { hashHex });
+    return toUint8Array(result.data);
+  }
+
+  initiateSession(params: {
+    peerDeviceIdHex: string;
+    peerUserId?: string;
+    peerBundle: {
+      identityEd25519PublicKeyHex: string;
+      identityX25519PublicKeyHex: string;
+      signedPreKeyPublicKeyHex: string;
+      signedPreKeySignatureHex: string;
+      oneTimePreKey: { keyIdHex: string; publicKeyHex: string } | null;
+    };
+  }): Promise<{ ephemeralPublicKeyHex: string; usedOneTimePreKeyIdHex: string | null }> {
+    return this.call('initiateSession', params);
+  }
+
+  respondSession(params: {
+    peerDeviceIdHex: string;
+    peerUserId?: string;
+    ephemeralPublicKeyHex: string;
+    initiatorIdentityX25519PublicKeyHex: string;
+    initiatorEd25519PublicKeyHex?: string;
+    oneTimePreKeyIdHex: string | null;
+  }): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('respondSession', params);
+  }
+
+  async encryptMessage(peerDeviceIdHex: string, plaintext: Uint8Array): Promise<Uint8Array> {
+    const result = await this.call<{ envelopeHex: string }>('encryptMessage', {
+      peerDeviceIdHex,
+      plaintextHex: Array.from(plaintext, (b) => b.toString(16).padStart(2, '0')).join(''),
+    });
+    return hexToBytes(result.envelopeHex);
+  }
+
+  async decryptMessage(peerDeviceIdHex: string, envelope: Uint8Array): Promise<Uint8Array> {
+    const result = await this.call<{ plaintextHex: string }>('decryptMessage', {
+      peerDeviceIdHex,
+      envelopeHex: Array.from(envelope, (b) => b.toString(16).padStart(2, '0')).join(''),
+    });
+    return hexToBytes(result.plaintextHex);
+  }
+}
+
+/** Create a client bound to a freshly spawned vault worker. */
+export function createVaultWorker(): VaultClient {
+  const worker = new Worker(new URL('./vault.worker.ts', import.meta.url), { type: 'module' });
+  return new VaultClient(worker as unknown as VaultPort);
+}

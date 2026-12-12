@@ -1,0 +1,513 @@
+/**
+ * Vault service: the request handler that lives inside
+ * `vault.worker.ts`. It owns the unlocked master key copy, the encrypted
+ * database, the media store, identity generation, and Double Ratchet
+ * sessions (persisted only in encrypted form in `peer_devices`). The UI
+ * thread talks to it exclusively through {@link VaultHost.handle} RPC;
+ * private keys and session secrets never cross that boundary — session
+ * establishment returns only public bundle material, and message
+ * operations exchange hex-encoded plaintext/envelopes with the worker.
+ *
+ * `VaultHost` additionally owns first-unlock: passwordless (non-explicit
+ * keyring/AES-GCM), passphrase/PIN, explicit first-run creation, or a
+ * raw master key (tests/advanced embedding). The worker entrypoint is a
+ * thin adapter over this class so the whole surface is unit-testable in
+ * Vitest without a real Worker.
+ */
+
+import { assertLength, bytesToHex, concatBytes, hexToBytes } from '../crypto/bytes';
+import { generateIdentity, type DeviceIdentity } from '../crypto/identity';
+import { deserializeSessionEncrypted, encryptMessage, decryptMessage, initInitiatorSession, initResponderSession, serializeSessionEncrypted, type RatchetSession } from '../crypto/ratchet';
+import { x3dhInitiator, x3dhResponder } from '../crypto/x3dh';
+import { VaultDatabase, type LockManagerLike, type MessageInput } from '../storage/db';
+import type { RawBackend } from '../storage/backend';
+import { IdbKeyVaultStore, KeyVault, MemoryKeyVaultStore, type KeyVaultStore, type KeyringHook } from '../storage/keyVault';
+import { MediaStore, type MediaBlobBackend } from '../storage/mediaStore';
+import { memzero } from '../crypto/kdf';
+
+export interface VaultServiceOptions {
+  mediaBackend?: MediaBlobBackend;
+  mediaQuotaBytes?: number;
+}
+
+function reqObject(params: unknown): Record<string, unknown> {
+  if (typeof params !== 'object' || params === null) {
+    throw new Error('vault: invalid request params');
+  }
+  return params as Record<string, unknown>;
+}
+
+function reqString(params: Record<string, unknown>, key: string): string {
+  const value = params[key];
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`vault: missing or invalid param ${key}`);
+  }
+  return value;
+}
+
+function optString(params: Record<string, unknown>, key: string): string | null {
+  const value = params[key];
+  return typeof value === 'string' ? value : null;
+}
+
+function optBoolean(params: Record<string, unknown>, key: string): boolean | undefined {
+  const value = params[key];
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function optNumber(params: Record<string, unknown>, key: string): number | undefined {
+  const value = params[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function hexField(params: Record<string, unknown>, key: string, byteLength?: number): Uint8Array {
+  const bytes = hexToBytes(reqString(params, key));
+  if (byteLength !== undefined) {
+    assertLength(bytes, byteLength, key);
+  }
+  return bytes;
+}
+
+function optHexField(params: Record<string, unknown>, key: string, byteLength?: number): Uint8Array | null {
+  const value = params[key];
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`vault: missing or invalid param ${key}`);
+  }
+  const bytes = hexToBytes(value);
+  if (byteLength !== undefined) {
+    assertLength(bytes, byteLength, key);
+  }
+  return bytes;
+}
+
+function bytesParam(params: Record<string, unknown>, key: string, hexKey: string): Uint8Array {
+  const value = params[key];
+  if (value instanceof Uint8Array) {
+    return value.slice();
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value).slice();
+  }
+  return hexField(params, hexKey);
+}
+
+export interface PublicIdentityBundle {
+  deviceIdHex: string;
+  ed25519PublicKeyHex: string;
+  x25519PublicKeyHex: string;
+  signedPreKeyPublicKeyHex: string;
+  signedPreKeySignatureHex: string;
+  oneTimePreKeys: Array<{ keyIdHex: string; publicKeyHex: string }>;
+}
+
+function publicBundle(identity: DeviceIdentity): PublicIdentityBundle {
+  return {
+    deviceIdHex: bytesToHex(identity.deviceId),
+    ed25519PublicKeyHex: bytesToHex(identity.ed25519.publicKey),
+    x25519PublicKeyHex: bytesToHex(identity.x25519.publicKey),
+    signedPreKeyPublicKeyHex: bytesToHex(identity.signedPreKey.publicKey),
+    signedPreKeySignatureHex: bytesToHex(identity.signedPreKey.signature),
+    oneTimePreKeys: identity.oneTimePreKeys.map((opk) => ({
+      keyIdHex: bytesToHex(opk.keyId),
+      publicKeyHex: bytesToHex(opk.publicKey),
+    })),
+  };
+}
+
+export class VaultService {
+  readonly db: VaultDatabase;
+  readonly mediaStore: MediaStore;
+  private masterKey: Uint8Array;
+  private sessions = new Map<string, RatchetSession>();
+
+  constructor(db: VaultDatabase, mediaStore: MediaStore, masterKey: Uint8Array) {
+    assertLength(masterKey, 32, 'vault master key');
+    this.db = db;
+    this.mediaStore = mediaStore;
+    this.masterKey = masterKey.slice();
+  }
+
+  static async openFromMasterKey(
+    masterKey: Uint8Array,
+    options: { backend?: RawBackend; mediaBackend?: MediaBlobBackend; mediaQuotaBytes?: number; lockManager?: LockManagerLike | null } = {},
+  ): Promise<VaultService> {
+    const db = await VaultDatabase.open({
+      masterKey,
+      ...(options.backend !== undefined ? { backend: options.backend } : {}),
+      ...(options.lockManager !== undefined ? { lockManager: options.lockManager } : {}),
+    });
+    const mediaStore = await MediaStore.open({
+      masterKey,
+      ...(options.mediaBackend !== undefined ? { backend: options.mediaBackend } : {}),
+      ...(options.mediaQuotaBytes !== undefined ? { quotaBytes: options.mediaQuotaBytes } : {}),
+    });
+    return new VaultService(db, mediaStore, masterKey);
+  }
+
+  async close(): Promise<void> {
+    this.mediaStore.close();
+    await this.db.close();
+    memzero(this.masterKey);
+  }
+
+  async handle(method: string, params: unknown): Promise<unknown> {
+    const p = reqObject(params);
+    switch (method) {
+      case 'generateIdentity': {
+        const identity = await generateIdentity();
+        await this.db.saveIdentity(identity);
+        return publicBundle(identity);
+      }
+      case 'loadIdentityPublic': {
+        const identity = await this.db.loadIdentity();
+        return identity === null ? null : publicBundle(identity);
+      }
+      case 'putContact':
+        return this.db.upsertContact({
+          peerUserId: reqString(p, 'peerUserId'),
+          displayName: reqString(p, 'displayName'),
+          ...(optBoolean(p, 'verified') !== undefined ? { verified: optBoolean(p, 'verified') } : {}),
+          safetyNumber: optString(p, 'safetyNumber'),
+        });
+      case 'getContact':
+        return this.db.getContact(reqString(p, 'peerUserId'));
+      case 'listContacts':
+        return this.db.listContacts();
+      case 'upsertPeerDevice':
+        return this.db.upsertPeerDevice({
+          deviceId: reqString(p, 'deviceIdHex'),
+          userId: optString(p, 'userId'),
+          ed25519PubKeyHex: optString(p, 'ed25519PubKeyHex'),
+          sessionStateEnc: optHexField(p, 'sessionStateEncHex'),
+        });
+      case 'getPeerDevice': {
+        const record = await this.db.getPeerDevice(reqString(p, 'deviceIdHex'));
+        return record === null ? null : {
+          deviceId: record.deviceId,
+          userId: record.userId,
+          ed25519PubKeyHex: record.ed25519PubKeyHex,
+          hasSession: record.sessionStateEnc !== null,
+          updatedAt: record.updatedAt,
+        };
+      }
+      case 'upsertConversation':
+        return this.db.upsertConversation({
+          id: reqString(p, 'id'),
+          kind: reqString(p, 'kind'),
+          title: 'title' in p ? optString(p, 'title') : undefined,
+          lastMessagePreview: 'lastMessagePreview' in p ? optString(p, 'lastMessagePreview') : undefined,
+          ...(optNumber(p, 'unreadCount') !== undefined ? { unreadCount: optNumber(p, 'unreadCount') } : {}),
+          ...(optNumber(p, 'updatedAt') !== undefined ? { updatedAt: optNumber(p, 'updatedAt') } : {}),
+          ...('lastMessageAt' in p ? { lastMessageAt: optNumber(p, 'lastMessageAt') ?? null } : {}),
+        });
+      case 'getConversation':
+        return this.db.getConversation(reqString(p, 'id'));
+      case 'listConversations':
+        return this.db.listConversations();
+      case 'putMessage': {
+        const input: MessageInput = {
+          id: reqString(p, 'id'),
+          conversationId: reqString(p, 'conversationId'),
+          senderDeviceId: reqString(p, 'senderDeviceIdHex'),
+          createdAt: reqNumber(p, 'createdAt'),
+          status: reqString(p, 'status'),
+          kind: reqString(p, 'kind'),
+          payload: p['payload'] ?? null,
+        };
+        return this.db.putMessage(input);
+      }
+      case 'getMessage':
+        return this.db.getMessage(reqString(p, 'id'));
+      case 'getMessagesPage':
+        return this.db.getMessagesPage(
+          reqString(p, 'conversationId'),
+          optNumber(p, 'beforeTs') ?? null,
+          optNumber(p, 'limit') ?? 30,
+        );
+      case 'updateMessageStatus':
+        return { ok: await this.db.updateMessageStatus(reqString(p, 'id'), reqString(p, 'status')) };
+      case 'deleteMessage':
+        return { ok: await this.db.deleteMessage(reqString(p, 'id')) };
+      case 'enqueueOutbox':
+        return this.db.enqueueOutbox({
+          id: reqString(p, 'id'),
+          conversationId: optString(p, 'conversationId'),
+          frame: bytesParam(p, 'frame', 'frameHex'),
+        }).then((record) => ({ ...record, frame: undefined }));
+      case 'listOutbox': {
+        const records = await this.db.listOutbox();
+        return records.map((record) => ({ ...record, frameHex: bytesToHex(record.frame), frame: undefined }));
+      }
+      case 'removeOutbox':
+        return { ok: await this.db.removeOutbox(reqString(p, 'id')) };
+      case 'incrementOutboxAttempt':
+        return { ok: await this.db.incrementOutboxAttempt(reqString(p, 'id'), optNumber(p, 'nextAttemptAt') ?? null) };
+      case 'setSyncWatermark':
+        await this.db.setSyncWatermark(reqString(p, 'key'), reqString(p, 'value'));
+        return { ok: true };
+      case 'getSyncWatermark':
+        return { value: await this.db.getSyncWatermark(reqString(p, 'key')) };
+      case 'mediaPut': {
+        const data = bytesParam(p, 'data', 'dataHex');
+        const result = await this.mediaStore.put(data);
+        return result;
+      }
+      case 'mediaGet':
+        return { data: await this.mediaStore.get(reqString(p, 'hashHex')) };
+      case 'mediaDelete':
+        return { ok: await this.mediaStore.delete(reqString(p, 'hashHex')) };
+      case 'mediaHas':
+        return { ok: await this.mediaStore.has(reqString(p, 'hashHex')) };
+      case 'initiateSession':
+        return this.initiateSession(p);
+      case 'respondSession':
+        return this.respondSession(p);
+      case 'encryptMessage': {
+        const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+        const session = await this.sessionFor(peerDeviceIdHex);
+        const envelope = await encryptMessage(session, hexField(p, 'plaintextHex'));
+        await this.persistSession(peerDeviceIdHex, session);
+        return { envelopeHex: bytesToHex(envelope) };
+      }
+      case 'decryptMessage': {
+        const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+        const session = await this.sessionFor(peerDeviceIdHex);
+        const plaintext = await decryptMessage(session, hexField(p, 'envelopeHex'));
+        await this.persistSession(peerDeviceIdHex, session);
+        return { plaintextHex: bytesToHex(plaintext) };
+      }
+      default:
+        throw new Error(`vault: unknown method ${method}`);
+    }
+  }
+
+  private async requireIdentity(): Promise<DeviceIdentity> {
+    const identity = await this.db.loadIdentity();
+    if (identity === null) {
+      throw new Error('vault: identity not initialized');
+    }
+    return identity;
+  }
+
+  private async initiateSession(p: Record<string, unknown>): Promise<unknown> {
+    const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+    const bundleRaw = reqObject(p['peerBundle']);
+    const opkRaw = bundleRaw['oneTimePreKey'];
+    const identity = await this.requireIdentity();
+    const result = await x3dhInitiator(identity, {
+      identityEd25519PublicKey: hexField(bundleRaw, 'identityEd25519PublicKeyHex', 32),
+      identityX25519PublicKey: hexField(bundleRaw, 'identityX25519PublicKeyHex', 32),
+      signedPreKeyPublicKey: hexField(bundleRaw, 'signedPreKeyPublicKeyHex', 32),
+      signedPreKeySignature: hexField(bundleRaw, 'signedPreKeySignatureHex', 64),
+      oneTimePreKey:
+        opkRaw === null || opkRaw === undefined
+          ? null
+          : {
+              keyId: hexField(reqObject(opkRaw), 'keyIdHex', 16),
+              publicKey: hexField(reqObject(opkRaw), 'publicKeyHex', 32),
+            },
+    });
+    const session = await initInitiatorSession({
+      sharedSecret: result.sharedSecret,
+      ephemeralKeyPair: result.ephemeralKeyPair,
+      peerSignedPreKeyPublicKey: hexField(bundleRaw, 'signedPreKeyPublicKeyHex', 32),
+      ownDeviceId: identity.deviceId,
+      peerDeviceId: hexToBytes(peerDeviceIdHex),
+    });
+    this.sessions.set(peerDeviceIdHex, session);
+    await this.db.upsertPeerDevice({
+      deviceId: peerDeviceIdHex,
+      userId: optString(p, 'peerUserId'),
+      ed25519PubKeyHex: reqString(bundleRaw, 'identityEd25519PublicKeyHex'),
+    });
+    await this.persistSession(peerDeviceIdHex, session);
+    return {
+      ephemeralPublicKeyHex: bytesToHex(result.ephemeralKeyPair.publicKey),
+      usedOneTimePreKeyIdHex: result.usedOneTimePreKeyId === null ? null : bytesToHex(result.usedOneTimePreKeyId),
+    };
+  }
+
+  private async respondSession(p: Record<string, unknown>): Promise<unknown> {
+    const peerDeviceIdHex = reqString(p, 'peerDeviceIdHex');
+    const identity = await this.requireIdentity();
+    const result = await x3dhResponder(identity, {
+      ephemeralPublicKey: hexField(p, 'ephemeralPublicKeyHex', 32),
+      initiatorIdentityX25519PublicKey: hexField(p, 'initiatorIdentityX25519PublicKeyHex', 32),
+      oneTimePreKeyId: optHexField(p, 'oneTimePreKeyIdHex', 16),
+    });
+    const session = await initResponderSession({
+      sharedSecret: result.sharedSecret,
+      ownSignedPreKeyKeyPair: {
+        publicKey: identity.signedPreKey.publicKey,
+        privateKey: identity.signedPreKey.privateKey,
+      },
+      initiatorEphemeralPublicKey: hexField(p, 'ephemeralPublicKeyHex', 32),
+      ownDeviceId: identity.deviceId,
+      peerDeviceId: hexToBytes(peerDeviceIdHex),
+    });
+    this.sessions.set(peerDeviceIdHex, session);
+    await this.db.upsertPeerDevice({
+      deviceId: peerDeviceIdHex,
+      userId: optString(p, 'peerUserId'),
+      ed25519PubKeyHex: optString(p, 'initiatorEd25519PublicKeyHex'),
+    });
+    await this.persistSession(peerDeviceIdHex, session);
+    return { ok: true };
+  }
+
+  private async sessionFor(peerDeviceIdHex: string): Promise<RatchetSession> {
+    const cached = this.sessions.get(peerDeviceIdHex);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const peer = await this.db.getPeerDevice(peerDeviceIdHex);
+    if (peer === null || peer.sessionStateEnc === null) {
+      throw new Error('vault: no session for peer device');
+    }
+    const packed = peer.sessionStateEnc;
+    if (packed.length < 24) {
+      throw new Error('vault: corrupted peer session state');
+    }
+    const session = await deserializeSessionEncrypted(packed.subarray(0, 24), packed.subarray(24), this.masterKey);
+    this.sessions.set(peerDeviceIdHex, session);
+    return session;
+  }
+
+  private async persistSession(peerDeviceIdHex: string, session: RatchetSession): Promise<void> {
+    const sealed = await serializeSessionEncrypted(session, this.masterKey);
+    await this.db.upsertPeerDevice({
+      deviceId: peerDeviceIdHex,
+      sessionStateEnc: concatBytes(sealed.nonce, sealed.ciphertext),
+    });
+  }
+}
+
+function reqNumber(params: Record<string, unknown>, key: string): number {
+  const value = params[key];
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`vault: missing or invalid param ${key}`);
+  }
+  return value;
+}
+
+// --- host (unlock + dispatch) --------------------------------------------------------------
+
+export interface VaultHostOptions {
+  backend?: RawBackend;
+  mediaBackend?: MediaBlobBackend;
+  mediaQuotaBytes?: number;
+  lockManager?: LockManagerLike | null;
+  keyVaultStore?: KeyVaultStore;
+  keyringHook?: KeyringHook | null;
+}
+
+export interface VaultInitParams {
+  masterKeyHex?: string;
+  passphrase?: string;
+  pin?: string;
+  create?: boolean;
+}
+
+/**
+ * Owns at most one unlocked {@link VaultService}. The worker entrypoint
+ * forwards every RPC here; `init` performs keyvault unlock (or explicit
+ * creation) and opens the database + media store.
+ */
+export class VaultHost {
+  private service: VaultService | null = null;
+  private options: VaultHostOptions;
+
+  constructor(options: VaultHostOptions = {}) {
+    this.options = options;
+  }
+
+  async init(params: unknown): Promise<{ backendKind: string; mediaKind: string }> {
+    const p = reqObject(params) as VaultInitParams;
+    let masterKey: Uint8Array;
+    if (typeof p.masterKeyHex === 'string' && p.masterKeyHex.length > 0) {
+      masterKey = hexToBytes(p.masterKeyHex);
+      assertLength(masterKey, 32, 'master key');
+    } else {
+      masterKey = await this.unlockFromKeyVault(p);
+    }
+    try {
+      this.service = await VaultService.openFromMasterKey(masterKey, {
+        ...(this.options.backend !== undefined ? { backend: this.options.backend } : {}),
+        ...(this.options.mediaBackend !== undefined ? { mediaBackend: this.options.mediaBackend } : {}),
+        ...(this.options.mediaQuotaBytes !== undefined ? { mediaQuotaBytes: this.options.mediaQuotaBytes } : {}),
+        ...(this.options.lockManager !== undefined ? { lockManager: this.options.lockManager } : {}),
+      });
+    } finally {
+      memzero(masterKey);
+    }
+    return {
+      backendKind: this.service.db.backendKind,
+      mediaKind: this.service.mediaStore.backendKind,
+    };
+  }
+
+  private async unlockFromKeyVault(p: VaultInitParams): Promise<Uint8Array> {
+    const store = this.options.keyVaultStore ?? new IdbKeyVaultStore();
+    const vault = KeyVault.open({
+      store,
+      ...(this.options.keyringHook !== undefined ? { keyringHook: this.options.keyringHook } : {}),
+    });
+    try {
+      await vault.unlockPasswordless();
+    } catch {
+      const secret = p.passphrase ?? p.pin;
+      if (secret !== undefined) {
+        try {
+          await vault.unlockWithPassphrase(secret);
+        } catch {
+          if (p.create !== true) {
+            throw new Error('vault: unable to unlock (wrong passphrase/PIN?)');
+          }
+          const created = await KeyVault.create({ store, passphrase: secret });
+          try {
+            return created.getMasterKey();
+          } finally {
+            created.lock();
+          }
+        }
+      } else if (p.create === true) {
+        const created = await KeyVault.create({ store });
+        try {
+          return created.getMasterKey();
+        } finally {
+          created.lock();
+        }
+      } else {
+        throw new Error('vault: unable to unlock (no passwordless key, passphrase required)');
+      }
+    }
+    try {
+      return vault.getMasterKey();
+    } finally {
+      vault.lock();
+    }
+  }
+
+  async handle(method: string, params: unknown): Promise<unknown> {
+    if (method === 'init') {
+      return this.init(params);
+    }
+    if (this.service === null) {
+      throw new Error('vault: not initialized');
+    }
+    return this.service.handle(method, params);
+  }
+
+  async close(): Promise<void> {
+    await this.service?.close();
+    this.service = null;
+  }
+}
+
+/** Convenience for tests/ephemeral hosts with an in-memory key vault store. */
+export function memoryKeyVaultStore(): MemoryKeyVaultStore {
+  return new MemoryKeyVaultStore();
+}

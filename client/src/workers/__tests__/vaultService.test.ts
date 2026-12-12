@@ -1,0 +1,272 @@
+import { beforeAll, describe, expect, it } from 'vitest';
+
+import { bytesToHex, hexToBytes, utf8Encode } from '../../crypto/bytes';
+import { initSodium } from '../../crypto/sodium';
+import { MemoryBackend } from '../../storage/backend';
+import { MemoryKeyVaultStore } from '../../storage/keyVault';
+import { MemoryMediaBackend } from '../../storage/mediaStore';
+import { VaultClient, type VaultPort } from '../vaultClient';
+import { VaultHost, VaultService } from '../vaultService';
+
+const ALICE_KEY = hexToBytes('a1'.repeat(32));
+const BOB_KEY = hexToBytes('b2'.repeat(32));
+
+beforeAll(async () => {
+  await initSodium();
+});
+
+async function makeService(masterKey: Uint8Array, backend = new MemoryBackend(), mediaBackend = new MemoryMediaBackend()): Promise<VaultService> {
+  // Two simulated devices share one JS process (and thus one Web Locks
+  // namespace); each device's worker would own its profile's lock in a
+  // real deployment, so tests opt out per-instance.
+  return VaultService.openFromMasterKey(masterKey, { backend, mediaBackend, lockManager: null });
+}
+
+describe('VaultService identity + sessions (worker-owned keys)', () => {
+  it('generateIdentity returns only public material and persists the identity', async () => {
+    const svc = await makeService(ALICE_KEY);
+    const bundle = (await svc.handle('generateIdentity', {})) as {
+      deviceIdHex: string;
+      ed25519PublicKeyHex: string;
+      oneTimePreKeys: unknown[];
+    };
+    expect(bundle.deviceIdHex).toHaveLength(32);
+    expect(bundle.oneTimePreKeys).toHaveLength(32);
+    const loaded = await svc.db.loadIdentity();
+    const serialized = JSON.stringify(bundle);
+    expect(serialized).not.toContain('privateKey');
+    expect(serialized).not.toContain(bytesToHex(loaded?.ed25519.privateKey as Uint8Array));
+    expect(serialized).not.toContain(bytesToHex(loaded?.x25519.privateKey as Uint8Array));
+
+    const reloaded = (await svc.handle('loadIdentityPublic', {})) as typeof bundle;
+    expect(reloaded.deviceIdHex).toBe(bundle.deviceIdHex);
+    await svc.close();
+  });
+
+  it('X3DH + Double Ratchet across two services, incl. session reload from encrypted storage', async () => {
+    const aliceBackend = new MemoryBackend();
+    const aliceMedia = new MemoryMediaBackend();
+    const bobBackend = new MemoryBackend();
+    const bobMedia = new MemoryMediaBackend();
+    const alice = await makeService(ALICE_KEY, aliceBackend, aliceMedia);
+    const bob = await makeService(BOB_KEY, bobBackend, bobMedia);
+
+    const aliceBundle = (await alice.handle('generateIdentity', {})) as never as {
+      deviceIdHex: string;
+      ed25519PublicKeyHex: string;
+      x25519PublicKeyHex: string;
+    };
+    const bobBundle = (await bob.handle('generateIdentity', {})) as never as {
+      deviceIdHex: string;
+      ed25519PublicKeyHex: string;
+      x25519PublicKeyHex: string;
+      signedPreKeyPublicKeyHex: string;
+      signedPreKeySignatureHex: string;
+      oneTimePreKeys: Array<{ keyIdHex: string; publicKeyHex: string }>;
+    };
+
+    const initiated = (await alice.handle('initiateSession', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      peerUserId: 'user-bob',
+      peerBundle: {
+        identityEd25519PublicKeyHex: bobBundle.ed25519PublicKeyHex,
+        identityX25519PublicKeyHex: bobBundle.x25519PublicKeyHex,
+        signedPreKeyPublicKeyHex: bobBundle.signedPreKeyPublicKeyHex,
+        signedPreKeySignatureHex: bobBundle.signedPreKeySignatureHex,
+        oneTimePreKey: bobBundle.oneTimePreKeys[0] ?? null,
+      },
+    })) as { ephemeralPublicKeyHex: string; usedOneTimePreKeyIdHex: string | null };
+    expect(initiated.usedOneTimePreKeyIdHex).not.toBeNull();
+
+    await bob.handle('respondSession', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      ephemeralPublicKeyHex: initiated.ephemeralPublicKeyHex,
+      initiatorIdentityX25519PublicKeyHex: aliceBundle.x25519PublicKeyHex,
+      initiatorEd25519PublicKeyHex: aliceBundle.ed25519PublicKeyHex,
+      oneTimePreKeyIdHex: initiated.usedOneTimePreKeyIdHex,
+    });
+
+    const enc1 = (await alice.handle('encryptMessage', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      plaintextHex: bytesToHex(utf8Encode('hello bob')),
+    })) as { envelopeHex: string };
+    const dec1 = (await bob.handle('decryptMessage', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      envelopeHex: enc1.envelopeHex,
+    })) as { plaintextHex: string };
+    expect(new TextDecoder().decode(hexToBytes(dec1.plaintextHex))).toBe('hello bob');
+
+    const enc2 = (await bob.handle('encryptMessage', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      plaintextHex: bytesToHex(utf8Encode('hi alice')),
+    })) as { envelopeHex: string };
+    const dec2 = (await alice.handle('decryptMessage', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      envelopeHex: enc2.envelopeHex,
+    })) as { plaintextHex: string };
+    expect(new TextDecoder().decode(hexToBytes(dec2.plaintextHex))).toBe('hi alice');
+
+    // Restart Alice's service over the same backends: the session must
+    // reload from encrypted peer_devices state and keep working.
+    const aliceRestarted = await makeService(ALICE_KEY, aliceBackend, aliceMedia);
+    const enc3 = (await aliceRestarted.handle('encryptMessage', {
+      peerDeviceIdHex: bobBundle.deviceIdHex,
+      plaintextHex: bytesToHex(utf8Encode('after restart')),
+    })) as { envelopeHex: string };
+    const dec3 = (await bob.handle('decryptMessage', {
+      peerDeviceIdHex: aliceBundle.deviceIdHex,
+      envelopeHex: enc3.envelopeHex,
+    })) as { plaintextHex: string };
+    expect(new TextDecoder().decode(hexToBytes(dec3.plaintextHex))).toBe('after restart');
+
+    await alice.close();
+    await bob.close();
+    await aliceRestarted.close();
+  });
+
+  it('CRUD + media through handle()', async () => {
+    const svc = await makeService(ALICE_KEY);
+    await svc.handle('putContact', { peerUserId: 'u9', displayName: 'Nine' });
+    expect(((await svc.handle('getContact', { peerUserId: 'u9' })) as { displayName: string }).displayName).toBe('Nine');
+
+    await svc.handle('putMessage', {
+      id: 'm1',
+      conversationId: 'c1',
+      senderDeviceIdHex: 'dev-a',
+      createdAt: 7,
+      status: 'queued',
+      kind: 'text',
+      payload: { text: 'via service' },
+    });
+    const page = (await svc.handle('getMessagesPage', { conversationId: 'c1' })) as Array<{ payload: { text: string } }>;
+    expect(page[0]?.payload.text).toBe('via service');
+
+    const media = (await svc.handle('mediaPut', { data: new Uint8Array([5, 4, 3, 2, 1]) })) as { hashHex: string };
+    const fetched = (await svc.handle('mediaGet', { hashHex: media.hashHex })) as { data: Uint8Array };
+    expect(Array.from(fetched.data)).toEqual([5, 4, 3, 2, 1]);
+
+    await expect(svc.handle('noSuchMethod', {})).rejects.toThrowError('unknown method');
+    await svc.close();
+  });
+});
+
+describe('VaultHost unlock flows', () => {
+  it('init with master key, then passphrase-locked reopen over shared stores', async () => {
+    const backend = new MemoryBackend();
+    const mediaBackend = new MemoryMediaBackend();
+    const keyStore = new MemoryKeyVaultStore();
+
+    const host1 = new VaultHost({ backend, mediaBackend, keyVaultStore: keyStore, lockManager: null });
+    await expect(host1.handle('generateIdentity', {})).rejects.toThrowError('not initialized');
+    const init1 = (await host1.handle('init', { create: true, passphrase: 'hunter2-correct' })) as { backendKind: string };
+    expect(init1.backendKind).toBe('memory');
+    const bundle1 = (await host1.handle('generateIdentity', {})) as { deviceIdHex: string };
+    await host1.close();
+
+    // Reopen: passwordless wrap unlocks without the passphrase (by
+    // design); passphrase verification itself is covered in
+    // keyVault.test.ts.
+    const host2 = new VaultHost({ backend, mediaBackend, keyVaultStore: keyStore, lockManager: null });
+    await host2.handle('init', { passphrase: 'hunter2-correct' });
+    const bundle2 = (await host2.handle('loadIdentityPublic', {})) as { deviceIdHex: string };
+    expect(bundle2.deviceIdHex).toBe(bundle1.deviceIdHex);
+    await host2.close();
+  });
+});
+
+// --- VaultClient over a loopback port pair (simulates the worker) ----------------
+
+class LoopbackEnd implements VaultPort {
+  peer: LoopbackEnd | null = null;
+  private listeners = new Set<(event: { data: unknown }) => void>();
+
+  postMessage(message: unknown, _transfer?: Transferable[]): void {
+    const peer = this.peer;
+    if (peer === null) {
+      throw new Error('loopback not connected');
+    }
+    queueMicrotask(() => peer.deliver(message));
+  }
+
+  addEventListener(_type: 'message', listener: (event: { data: unknown }) => void): void {
+    this.listeners.add(listener);
+  }
+
+  removeEventListener(_type: 'message', listener: (event: { data: unknown }) => void): void {
+    this.listeners.delete(listener);
+  }
+
+  deliver(data: unknown): void {
+    for (const listener of this.listeners) {
+      listener({ data });
+    }
+  }
+}
+
+describe('VaultClient RPC over a simulated worker port', () => {
+  it('init/identity/messages/media round-trip through the client', async () => {
+    const host = new VaultHost({ backend: new MemoryBackend(), mediaBackend: new MemoryMediaBackend(), lockManager: null });
+    const clientEnd = new LoopbackEnd();
+    const workerEnd = new LoopbackEnd();
+    clientEnd.peer = workerEnd;
+    workerEnd.peer = clientEnd;
+    // Worker-side glue mirrors vault.worker.ts.
+    workerEnd.addEventListener('message', (event) => {
+      const request = event.data as { id: number; method: string; params: unknown };
+      void (async () => {
+        try {
+          const result = await host.handle(request.method, request.params ?? {});
+          let transfer: Transferable[] = [];
+          if (typeof result === 'object' && result !== null && 'data' in result) {
+            const data = (result as { data: unknown }).data;
+            if (data instanceof Uint8Array) {
+              const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+              (result as { data: unknown }).data = new Uint8Array(copy);
+              transfer = [copy];
+            }
+          }
+          // Responses go out through THIS end's postMessage (to the peer).
+          workerEnd.postMessage({ id: request.id, ok: true, result }, transfer);
+        } catch (error) {
+          workerEnd.postMessage({
+            id: request.id,
+            ok: false,
+            error: error instanceof Error ? error.message : 'failed',
+          });
+        }
+      })();
+    });
+
+    const client = new VaultClient(clientEnd);
+    const init = await client.init({ masterKeyHex: bytesToHex(ALICE_KEY) });
+    expect(init.backendKind).toBe('memory');
+
+    const bundle = await client.generateIdentity();
+    expect(bundle.deviceIdHex).toHaveLength(32);
+    expect(JSON.stringify(bundle)).not.toContain('privateKey');
+
+    await client.putContact({ peerUserId: 'u1', displayName: 'RPC User' });
+    expect((await client.getContact('u1'))?.displayName).toBe('RPC User');
+
+    await client.putMessage({
+      id: 'mm1',
+      conversationId: 'c1',
+      senderDeviceIdHex: 'dev-x',
+      createdAt: 99,
+      status: 'queued',
+      kind: 'text',
+      payload: { text: 'over rpc' },
+    });
+    const page = await client.getMessagesPage('c1');
+    expect((page[0]?.payload as { text: string }).text).toBe('over rpc');
+
+    const mediaData = new Uint8Array([10, 20, 30, 40]);
+    const put = await client.mediaPut(mediaData, true);
+    const got = await client.mediaGet(put.hashHex);
+    expect(Array.from(got)).toEqual([10, 20, 30, 40]);
+
+    client.close();
+    await expect(client.listContacts()).rejects.toThrowError('closed');
+    await host.close();
+  });
+});

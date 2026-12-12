@@ -1,0 +1,338 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NullWire — Aarav Chat</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#22C55E',
+        'on-primary': '#090A0C',
+        'primary-container': '#0F291A',
+        'on-primary-container': '#6BFF8F',
+        'warning': '#F59E0B',
+        'on-warning': '#090A0C',
+        'warning-container': '#2A1B05',
+        'on-warning-container': '#FFB95F',
+        'danger': '#EF4444',
+        'on-danger': '#090A0C',
+        'surface': '#090A0C',
+        'surface-video': '#0D1014',
+        'surface-sidebar': '#0F1115',
+        'surface-elevated': '#121418',
+        'surface-card': '#191C22',
+        'surface-active-row': '#191D24',
+        'surface-segment-active': '#1F242D',
+        'qr-frame': '#FFFFFF',
+        'on-qr-frame': '#090A0C',
+        'bubble-incoming': '#161920',
+        'bubble-outgoing': '#142B22',
+        'on-surface': '#F4F5F7',
+        'on-surface-muted': '#8E95A2',
+        'outline': '#242830',
+        'outline-desktop': '#22262E',
+        'outline-subtle': '#1A1D24',
+        'outline-outgoing': '#1E4635',
+        'outline-pip': '#2D333D',
+        'member-sky': '#38BDF8',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <div class="min-h-[884px] w-full bg-surface text-on-surface flex flex-col" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+    <!-- 1. Top Header (56px, #090A0C with 1px bottom border #242830) -->
+    <header class="sticky top-0 z-20 h-14 bg-surface border-b border-outline px-sm flex items-center justify-between gap-xs">
+      <div class="flex items-center gap-xs min-w-0">
+        <!-- Back chevron -->
+        <a href="../nullwire-chats/NullWireChats.html" aria-label="Back to encrypted chats" class="inline-flex items-center justify-center w-8 h-9 rounded-full text-on-surface hover:bg-surface-elevated transition-colors duration-state-change ease-state-change shrink-0">
+          <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">chevron_left</span>
+        </a>
+
+        <!-- Small avatar AR -->
+        <!-- COMPONENT: avatar-initials -->
+        <div data-component-id="avatar-initials" data-component-type="avatar" data-component-variant="initials" role="img" aria-label="Aarav avatar" class="w-8 h-8 rounded-full bg-surface-card border border-outline flex items-center justify-center shrink-0 mr-xs">
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface">AR</span>
+        </div>
+
+        <!-- Name + E2EE subtitle -->
+        <div class="min-w-0 flex flex-col">
+          <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface leading-tight">Aarav</span>
+          <div class="flex items-center gap-xs">
+            <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 13px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">verified_user</span>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted whitespace-nowrap">E2EE Verified • Direct P2P</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right actions: Voice Call, Video Call, 3-dot info menu -->
+      <div class="flex items-center shrink-0">
+        <!-- COMPONENT: button-icon -->
+        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Start encrypted voice call" class="inline-flex items-center justify-center w-8 h-9 rounded-full text-on-surface-muted hover:text-on-surface hover:bg-surface-elevated transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined" style="font-size: 18px;" aria-hidden="true">call</span>
+        </button>
+        <!-- COMPONENT: button-icon -->
+        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Start encrypted video call" class="inline-flex items-center justify-center w-8 h-9 rounded-full text-on-surface-muted hover:text-on-surface hover:bg-surface-elevated transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined" style="font-size: 19px;" aria-hidden="true">videocam</span>
+        </button>
+        <!-- COMPONENT: button-icon -->
+        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Conversation info and keys" class="inline-flex items-center justify-center w-8 h-9 rounded-full text-on-surface-muted hover:text-on-surface hover:bg-surface-elevated transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined" style="font-size: 18px;" aria-hidden="true">more_vert</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Message Stream -->
+    <main class="flex-1 flex flex-col px-lg pt-md pb-24 gap-md">
+
+      <!-- 2. Subtle Top System Pill -->
+      <div class="flex justify-center pb-xs">
+        <div class="inline-flex items-center gap-xs px-md py-xs rounded-full bg-surface-elevated border border-outline">
+          <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 13px;" aria-hidden="true">lock</span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-muted">Messages live only on your devices. Zero server storage.</span>
+        </div>
+      </div>
+
+      <!-- 3. Message Stream -->
+
+      <!-- Incoming text bubble -->
+      <div class="flex justify-start">
+        <div class="max-w-[82%] rounded-md rounded-tl-sm bg-bubble-incoming border border-outline px-md py-sm flex flex-col gap-xs">
+          <p data-design-text-token="body-md" class="font-body text-body-md text-on-surface text-pretty">
+            Just reached the cafe, sending the sunset shot and voice note.
+          </p>
+          <div class="flex justify-end">
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">11:14</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Incoming compressed photo bubble -->
+      <div class="flex justify-start">
+        <div class="max-w-[82%] w-72 rounded-md rounded-tl-sm bg-bubble-incoming border border-outline p-xs">
+          <div class="relative rounded-DEFAULT overflow-hidden border border-outline-subtle">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrB9yEbafXs6vdrZrgO3CCkFVx9L4ojHBHroWXhctTCElaizY83cxguA4GBhecAmyrNtNmH9sIMm-Y3HYIXy_-V6AoXCB6Tke09GzSTnWmUdnsyx3ziytP0KASMl48EEi2xd-PWKKIQ2vwQAm0GYSjETw76AiFGdIKdYBXcbcz1VmpqJ-TLeWSFb1AWWJK5M5VZmyMu3nVkErGAG-aTBB-gskSjSrwoWIChiU4wWMzCv3aCMG90" alt="Sunset view from coastal cafe in Goa" class="w-full h-40 object-cover block">
+            <div class="absolute inset-x-sm bottom-sm flex items-center justify-between gap-sm">
+              <span data-design-text-token="mono-sm" class="inline-flex items-center px-sm py-xs rounded-full bg-surface border border-outline font-mono text-mono-sm text-on-surface tabular-nums">
+                WebP • 138 KB • E2EE
+              </span>
+              <span data-design-text-token="mono-sm" class="inline-flex items-center px-sm py-xs rounded-full bg-surface border border-outline font-mono text-mono-sm text-on-surface-muted tabular-nums">
+                11:15
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Incoming voice note bubble -->
+      <div class="flex justify-start">
+        <div class="max-w-[86%] w-72 rounded-md rounded-tl-sm bg-bubble-incoming border border-outline px-md py-sm flex flex-col gap-xs">
+          <div class="flex items-center gap-sm">
+            <!-- Play button -->
+            <button id="voice-play-btn" type="button" aria-label="Play voice note" class="w-9 h-9 rounded-full bg-primary text-on-primary flex items-center justify-center shrink-0 transition-transform duration-state-change ease-state-change active:scale-95">
+              <span class="material-symbols-outlined" style="font-size: 20px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">play_arrow</span>
+            </button>
+
+            <!-- Crisp minimal bar waveform -->
+            <div class="flex-1 flex items-center gap-xs h-7" aria-hidden="true">
+              <span class="w-1 h-2.5 rounded-full bg-primary"></span>
+              <span class="w-1 h-4 rounded-full bg-primary"></span>
+              <span class="w-1 h-6 rounded-full bg-primary"></span>
+              <span class="w-1 h-3 rounded-full bg-primary"></span>
+              <span class="w-1 h-5 rounded-full bg-primary"></span>
+              <span class="w-1 h-3.5 rounded-full bg-outline"></span>
+              <span class="w-1 h-6 rounded-full bg-outline"></span>
+              <span class="w-1 h-4 rounded-full bg-outline"></span>
+              <span class="w-1 h-2.5 rounded-full bg-outline"></span>
+              <span class="w-1 h-5 rounded-full bg-outline"></span>
+              <span class="w-1 h-3 rounded-full bg-outline"></span>
+              <span class="w-1 h-4 rounded-full bg-outline"></span>
+            </div>
+
+            <!-- Duration + speed toggle -->
+            <div class="flex items-center gap-xs shrink-0">
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface tabular-nums">0:24</span>
+              <button id="speed-toggle-btn" type="button" aria-label="Playback speed" class="px-xs py-xs rounded-sm bg-surface-card border border-outline font-mono text-mono-sm text-on-surface hover:border-on-surface-muted transition-colors duration-state-change ease-state-change tabular-nums">
+                <span data-design-text-token="mono-sm">1.5x</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between">
+            <span data-design-text-token="mono-sm" class="px-xs rounded-sm bg-surface-elevated border border-outline font-mono text-mono-sm text-on-surface-muted">Opus</span>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">11:16</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Outgoing P2P Large File Transfer Card -->
+      <div class="flex justify-end">
+        <div class="max-w-[86%] w-72 rounded-md rounded-tr-sm bg-bubble-outgoing border border-outline-outgoing p-md flex flex-col gap-sm">
+          <div class="flex items-start gap-sm">
+            <div class="w-9 h-9 rounded-sm bg-primary-container border border-outline-outgoing flex items-center justify-center shrink-0 text-primary">
+              <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">video_file</span>
+            </div>
+            <div class="min-w-0 flex-1 flex flex-col gap-xs">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface truncate">goa_drone_raw.mp4</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">184 MB • Direct P2P • 6.4 MB/s</span>
+            </div>
+          </div>
+
+          <!-- Sleek emerald progress bar at 68% -->
+          <div class="w-full h-1.5 rounded-full bg-surface border border-outline-outgoing overflow-hidden" role="progressbar" aria-valuenow="68" aria-valuemin="0" aria-valuemax="100" aria-label="P2P file transfer progress">
+            <div class="h-full bg-primary rounded-full" style="width: 68%;"></div>
+          </div>
+
+          <div class="flex items-center justify-between">
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-primary tabular-nums">68%</span>
+            <button type="button" class="font-label text-label-sm text-on-surface-muted hover:text-on-surface transition-colors duration-state-change ease-state-change">
+              <span data-design-text-token="label-sm">Cancel</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Outgoing text bubble -->
+      <div class="flex justify-end">
+        <div class="max-w-[82%] rounded-md rounded-tr-sm bg-bubble-outgoing border border-outline-outgoing px-md py-sm flex flex-col gap-xs">
+          <p data-design-text-token="body-md" class="font-body text-body-md text-on-surface text-pretty">
+            Nice! Transferring directly over WebRTC now, zero server relay.
+          </p>
+          <div class="flex items-center justify-end gap-xs">
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">11:18</span>
+            <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 15px;" aria-label="Delivered">done_all</span>
+          </div>
+        </div>
+      </div>
+
+    </main>
+
+    <!-- 4. Bottom Composer Bar -->
+    <footer class="fixed bottom-0 left-0 right-0 z-20 bg-surface border-t border-outline px-md py-sm">
+      <form id="composer-form" class="flex items-center gap-sm" onsubmit="return false;">
+        <!-- Left: Paperclip attachment icon -->
+        <button type="button" aria-label="Attach encrypted file or image" class="inline-flex items-center justify-center w-10 h-10 rounded-full text-on-surface-muted hover:text-on-surface hover:bg-surface-elevated transition-colors duration-state-change ease-state-change shrink-0">
+          <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">attach_file</span>
+        </button>
+
+        <!-- Center: Pill text input -->
+        <div class="flex-1 flex items-center rounded-full bg-surface-elevated border border-outline px-lg h-10 focus-within:border-on-surface-muted transition-colors duration-state-change ease-state-change">
+          <input id="message-input" type="text" aria-label="Encrypted message" placeholder="Encrypted message..." class="w-full bg-transparent border-none p-0 font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:ring-0 focus:outline-none">
+        </div>
+
+        <!-- Right: Microphone hold-to-record (turns into emerald Send arrow when typing) -->
+        <button id="composer-action-btn" type="button" aria-label="Hold to record voice note" class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-surface-elevated border border-outline text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change shrink-0">
+          <span id="composer-action-icon" class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">mic</span>
+        </button>
+      </form>
+    </footer>
+
+  </div>
+
+  <script>
+    (function () {
+      var input = document.getElementById('message-input');
+      var actionBtn = document.getElementById('composer-action-btn');
+      var actionIcon = document.getElementById('composer-action-icon');
+      var speedBtn = document.getElementById('speed-toggle-btn');
+      var speeds = ['1.0x', '1.5x', '2.0x'];
+      var speedIdx = 1;
+
+      if (input && actionBtn && actionIcon) {
+        input.addEventListener('input', function () {
+          var hasText = input.value.trim().length > 0;
+          if (hasText) {
+            actionIcon.textContent = 'arrow_upward';
+            actionBtn.setAttribute('aria-label', 'Send encrypted message');
+            actionBtn.className = 'inline-flex items-center justify-center w-10 h-10 rounded-full bg-primary text-on-primary transition-colors duration-state-change ease-state-change shrink-0';
+          } else {
+            actionIcon.textContent = 'mic';
+            actionBtn.setAttribute('aria-label', 'Hold to record voice note');
+            actionBtn.className = 'inline-flex items-center justify-center w-10 h-10 rounded-full bg-surface-elevated border border-outline text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change shrink-0';
+          }
+        });
+      }
+
+      if (speedBtn) {
+        speedBtn.addEventListener('click', function () {
+          speedIdx = (speedIdx + 1) % speeds.length;
+          var span = speedBtn.querySelector('span');
+          if (span) span.textContent = speeds[speedIdx];
+        });
+      }
+    })();
+  </script>
+
+
+</body></html>

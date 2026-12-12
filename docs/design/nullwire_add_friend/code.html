@@ -1,0 +1,317 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NullWire — Add Friend</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#22C55E',
+        'on-primary': '#090A0C',
+        'primary-container': '#0F291A',
+        'on-primary-container': '#6BFF8F',
+        'warning': '#F59E0B',
+        'on-warning': '#090A0C',
+        'warning-container': '#2A1B05',
+        'on-warning-container': '#FFB95F',
+        'danger': '#EF4444',
+        'on-danger': '#090A0C',
+        'surface': '#090A0C',
+        'surface-video': '#0D1014',
+        'surface-sidebar': '#0F1115',
+        'surface-elevated': '#121418',
+        'surface-card': '#191C22',
+        'surface-active-row': '#191D24',
+        'surface-segment-active': '#1F242D',
+        'qr-frame': '#FFFFFF',
+        'on-qr-frame': '#090A0C',
+        'bubble-incoming': '#161920',
+        'bubble-outgoing': '#142B22',
+        'on-surface': '#F4F5F7',
+        'on-surface-muted': '#8E95A2',
+        'outline': '#242830',
+        'outline-desktop': '#22262E',
+        'outline-subtle': '#1A1D24',
+        'outline-outgoing': '#1E4635',
+        'outline-pip': '#2D333D',
+        'member-sky': '#38BDF8',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <div class="min-h-[884px] w-full bg-surface text-on-surface flex flex-col" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+    <!-- 1. Header -->
+    <header class="bg-surface border-b border-outline px-lg py-md flex items-center gap-sm">
+      <a href="../nullwire-chats/NullWireChats.html" aria-label="Back to encrypted chats" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-surface-elevated border border-outline text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change shrink-0">
+        <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">chevron_left</span>
+      </a>
+      <div class="min-w-0 flex-1 flex flex-col gap-xs">
+        <h1 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-on-surface leading-tight">Add Friend</h1>
+        <p data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted text-pretty">
+          Exchange keys directly—no phone number or email required
+        </p>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-1 flex flex-col px-lg py-lg gap-lg">
+
+      <!-- 2. Segmented Toggle Pill (#121418 surface; selected #1F242D) -->
+      <div role="tablist" aria-label="Add friend mode" class="grid grid-cols-2 gap-xs p-xs rounded-full bg-surface-elevated border border-outline">
+        <button role="tab" id="tab-qr-card" aria-selected="true" aria-controls="panel-qr-card" tabindex="0" type="button" class="min-h-10 rounded-full bg-surface-segment-active text-on-surface font-label text-label-md transition-colors duration-state-change ease-state-change">
+          <span data-design-text-token="label-md">My QR Card</span>
+        </button>
+        <button role="tab" id="tab-scan-friend" aria-selected="false" aria-controls="panel-scan-friend" tabindex="-1" type="button" class="min-h-10 rounded-full text-on-surface-muted hover:text-on-surface font-label text-label-md transition-colors duration-state-change ease-state-change">
+          <span data-design-text-token="label-md">Scan Friend</span>
+        </button>
+      </div>
+
+      <!-- Panel 1: My QR Card -->
+      <div id="panel-qr-card" role="tabpanel" aria-labelledby="tab-qr-card" class="flex flex-col gap-lg">
+
+        <!-- 3. Main QR Card (#121418, 1px #242830, 20px radius) -->
+        <section aria-label="Your NullWire QR identity card" class="rounded-xl bg-surface-elevated border border-outline p-xl flex flex-col items-center gap-lg">
+          <!-- High-contrast square QR code inside clean white padded inner frame -->
+          <div class="rounded-md bg-qr-frame p-lg flex items-center justify-center">
+            <svg viewBox="0 0 25 25" width="176" height="176" shape-rendering="crispEdges" role="img" aria-label="Kabir NullWire public key QR code" class="block text-on-qr-frame">
+              <!-- Top-left finder pattern -->
+              <path fill="currentColor" d="M0,0 h7 v7 h-7 z M1,1 v5 h5 v-5 z M2,2 h3 v3 h-3 z"></path>
+              <!-- Top-right finder pattern -->
+              <path fill="currentColor" d="M18,0 h7 v7 h-7 z M19,1 v5 h5 v-5 z M20,2 h3 v3 h-3 z"></path>
+              <!-- Bottom-left finder pattern -->
+              <path fill="currentColor" d="M0,18 h7 v7 h-7 z M1,19 v5 h5 v-5 z M2,20 h3 v3 h-3 z"></path>
+              <!-- Alignment pattern -->
+              <path fill="currentColor" d="M16,16 h5 v5 h-5 z M17,17 v3 h3 v-3 z M18,18 h1 v1 h-1 z"></path>
+              <!-- Timing & data modules -->
+              <path fill="currentColor" d="
+                M8,0 h2 v1 h-2 z M12,0 h1 v2 h-1 z M15,0 h2 v1 h-2 z
+                M9,1 h1 v2 h-1 z M14,1 h1 v1 h-1 z M16,1 h1 v3 h-1 z
+                M8,2 h1 v2 h-1 z M11,2 h2 v1 h-2 z
+                M10,3 h1 v2 h-1 z M13,3 h2 v2 h-2 z
+                M8,5 h2 v1 h-2 z M11,5 h1 v2 h-1 z M15,5 h2 v1 h-2 z
+                M8,6 h1 v1 h-1 z M10,6 h1 v1 h-1 z M12,6 h1 v1 h-1 z M14,6 h1 v1 h-1 z M16,6 h1 v1 h-1 z
+                M0,8 h1 v1 h-1 z M2,8 h2 v1 h-2 z M6,8 h1 v1 h-1 z M8,8 h2 v2 h-2 z M12,8 h3 v1 h-3 z M17,8 h2 v1 h-2 z M21,8 h2 v1 h-2 z M24,8 h1 v2 h-1 z
+                M1,9 h2 v2 h-2 z M5,9 h2 v1 h-2 z M11,9 h1 v2 h-1 z M15,9 h2 v2 h-2 z M19,9 h2 v1 h-2 z M22,9 h1 v2 h-1 z
+                M0,10 h1 v2 h-1 z M4,10 h1 v2 h-1 z M6,10 h1 v1 h-1 z M9,10 h2 v1 h-2 z M13,10 h2 v2 h-2 z M18,10 h1 v2 h-1 z M20,10 h2 v1 h-2 z
+                M2,11 h2 v1 h-2 z M7,11 h2 v2 h-2 z M12,11 h1 v2 h-1 z M16,11 h2 v1 h-2 z M23,11 h2 v1 h-2 z
+                M0,12 h2 v1 h-2 z M4,12 h1 v1 h-1 z M6,12 h1 v1 h-1 z M10,12 h2 v2 h-2 z M14,12 h1 v2 h-1 z M19,12 h3 v1 h-3 z M23,12 h1 v2 h-1 z
+                M1,13 h2 v2 h-2 z M5,13 h2 v1 h-2 z M8,13 h1 v2 h-1 z M13,13 h1 v1 h-1 z M16,13 h2 v2 h-2 z M20,13 h1 v2 h-1 z
+                M0,14 h1 v2 h-1 z M3,14 h2 v1 h-2 z M6,14 h1 v1 h-1 z M9,14 h2 v1 h-2 z M12,14 h2 v2 h-2 z M15,14 h1 v1 h-1 z M18,14 h2 v1 h-2 z M22,14 h2 v2 h-2 z
+                M2,15 h1 v2 h-1 z M4,15 h2 v2 h-2 z M7,15 h2 v1 h-2 z M11,15 h1 v2 h-1 z M14,15 h2 v1 h-2 z M21,15 h1 v1 h-1 z M24,15 h1 v2 h-1 z
+                M0,16 h1 v1 h-1 z M6,16 h1 v1 h-1 z M8,16 h2 v2 h-2 z M12,16 h1 v1 h-1 z M14,16 h1 v2 h-1 z M22,16 h2 v1 h-2 z
+                M9,17 h2 v1 h-2 z M13,17 h1 v2 h-1 z M23,17 h2 v2 h-2 z
+                M8,18 h1 v2 h-1 z M11,18 h2 v1 h-2 z M15,18 h1 v2 h-1 z M22,18 h1 v2 h-1 z
+                M9,19 h2 v2 h-2 z M14,19 h1 v1 h-1 z
+                M8,20 h1 v1 h-1 z M12,20 h2 v2 h-2 z M22,20 h2 v1 h-2 z
+                M9,21 h1 v2 h-1 z M11,21 h1 v1 h-1 z M15,21 h2 v2 h-2 z M19,21 h2 v1 h-2 z M23,21 h2 v2 h-2 z
+                M8,22 h1 v2 h-1 z M10,22 h2 v1 h-2 z M13,22 h2 v2 h-2 z M18,22 h1 v2 h-1 z M21,22 h2 v1 h-2 z
+                M9,23 h2 v2 h-2 z M12,23 h1 v1 h-1 z M16,23 h2 v1 h-2 z M20,23 h1 v2 h-1 z M24,23 h1 v2 h-1 z
+                M8,24 h1 v1 h-1 z M11,24 h2 v1 h-2 z M15,24 h1 v1 h-1 z M18,24 h2 v1 h-2 z M22,24 h2 v1 h-2 z
+              "></path>
+            </svg>
+          </div>
+
+          <!-- Display Name + Device ID badge -->
+          <div class="flex flex-col items-center gap-xs">
+            <h2 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-on-surface">Kabir</h2>
+            <span data-design-text-token="mono-sm" class="inline-flex items-center px-sm py-xs rounded-sm bg-surface-card border border-outline font-mono text-mono-sm text-on-surface-muted tabular-nums">
+              dev_9f4a...82c1
+            </span>
+          </div>
+
+          <!-- Two side-by-side compact action buttons -->
+          <div class="grid grid-cols-2 gap-sm w-full">
+            <!-- COMPONENT: button-with-icon -->
+            <button id="btn-copy-link" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-xs rounded-full bg-surface-card border border-outline text-on-surface px-sm min-h-[44px] font-label text-label-md hover:border-on-surface-muted transition-colors duration-state-change ease-state-change active:scale-95">
+              <span class="material-symbols-outlined shrink-0" style="font-size: 16px;" aria-hidden="true">content_copy</span>
+              <span data-design-text-token="label-md" class="whitespace-nowrap">Copy Contact Link</span>
+            </button>
+            <!-- COMPONENT: button-with-icon -->
+            <button id="btn-share-card" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-xs rounded-full bg-surface-card border border-outline text-on-surface px-md min-h-[44px] font-label text-label-md hover:border-on-surface-muted transition-colors duration-state-change ease-state-change active:scale-95">
+              <span class="material-symbols-outlined shrink-0" style="font-size: 16px;" aria-hidden="true">ios_share</span>
+              <span data-design-text-token="label-md" class="whitespace-nowrap">Share Card</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- 4. Secondary Card: Safety Number Verification preview -->
+        <section aria-label="Safety Number Verification" class="rounded-md bg-surface-elevated border border-outline p-lg flex flex-col gap-md">
+          <div class="flex items-center gap-sm">
+            <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 18px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">verified_user</span>
+            <h2 data-design-text-token="title-md" class="font-title text-title-md text-on-surface">60-Digit Safety Number</h2>
+          </div>
+
+          <!-- 3-row x 4-column grid of monospace 5-digit numbers -->
+          <div class="grid grid-cols-4 gap-sm rounded-DEFAULT bg-surface border border-outline-subtle p-md text-center">
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">48291</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">03948</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">77210</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">55921</span>
+
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">19402</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">83615</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">60294</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">31847</span>
+
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">94012</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">27583</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">44109</span>
+            <span data-design-text-token="mono-md" class="font-mono text-mono-md text-on-surface tabular-nums">72635</span>
+          </div>
+
+          <!-- Bottom full-width subtle outline button -->
+          <button id="btn-verify-contact" type="button" aria-pressed="false" class="w-full min-h-[44px] rounded-full bg-surface border border-outline text-on-surface hover:bg-surface-card font-label text-label-md inline-flex items-center justify-center gap-xs transition-colors duration-state-change ease-state-change active:scale-95">
+            <span data-design-text-token="label-md">Mark Contact as Verified</span>
+          </button>
+        </section>
+
+      </div>
+
+      <!-- Panel 2: Scan Friend (hidden by default) -->
+      <div id="panel-scan-friend" role="tabpanel" aria-labelledby="tab-scan-friend" hidden class="flex flex-col gap-lg">
+        <section class="rounded-xl bg-surface-elevated border border-outline p-xl flex flex-col items-center gap-lg">
+          <div class="w-56 h-56 rounded-md bg-surface border border-outline flex flex-col items-center justify-center gap-sm">
+            <span class="material-symbols-outlined text-primary" style="font-size: 40px;" aria-hidden="true">qr_code_scanner</span>
+            <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted text-center px-md">
+              Point camera at a friend&#39;s NullWire QR card
+            </span>
+          </div>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted">Local camera • Zero telemetry</span>
+        </section>
+      </div>
+
+    </main>
+
+  </div>
+
+  <script>
+    (function () {
+      var tabQr = document.getElementById('tab-qr-card');
+      var tabScan = document.getElementById('tab-scan-friend');
+      var panelQr = document.getElementById('panel-qr-card');
+      var panelScan = document.getElementById('panel-scan-friend');
+      var copyBtn = document.getElementById('btn-copy-link');
+      var verifyBtn = document.getElementById('btn-verify-contact');
+
+      function selectTab(isQr) {
+        tabQr.setAttribute('aria-selected', String(isQr));
+        tabScan.setAttribute('aria-selected', String(!isQr));
+        tabQr.tabIndex = isQr ? 0 : -1;
+        tabScan.tabIndex = isQr ? -1 : 0;
+        panelQr.hidden = !isQr;
+        panelScan.hidden = isQr;
+        if (isQr) {
+          tabQr.className = 'min-h-10 rounded-full bg-surface-segment-active text-on-surface font-label text-label-md transition-colors duration-state-change ease-state-change';
+          tabScan.className = 'min-h-10 rounded-full text-on-surface-muted hover:text-on-surface font-label text-label-md transition-colors duration-state-change ease-state-change';
+        } else {
+          tabScan.className = 'min-h-10 rounded-full bg-surface-segment-active text-on-surface font-label text-label-md transition-colors duration-state-change ease-state-change';
+          tabQr.className = 'min-h-10 rounded-full text-on-surface-muted hover:text-on-surface font-label text-label-md transition-colors duration-state-change ease-state-change';
+        }
+      }
+
+      if (tabQr && tabScan) {
+        tabQr.addEventListener('click', function () { selectTab(true); });
+        tabScan.addEventListener('click', function () { selectTab(false); });
+      }
+
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          var label = copyBtn.querySelector('span[data-design-text-token]');
+          if (label) {
+            label.textContent = 'Copied Link';
+            setTimeout(function () { label.textContent = 'Copy Contact Link'; }, 1500);
+          }
+        });
+      }
+
+      if (verifyBtn) {
+        verifyBtn.addEventListener('click', function () {
+          var verified = verifyBtn.getAttribute('aria-pressed') === 'true';
+          verifyBtn.setAttribute('aria-pressed', String(!verified));
+          var label = verifyBtn.querySelector('span[data-design-text-token]');
+          if (!verified) {
+            verifyBtn.className = 'w-full min-h-[44px] rounded-full bg-primary-container border border-outline-outgoing text-primary font-label text-label-md inline-flex items-center justify-center gap-xs transition-colors duration-state-change ease-state-change active:scale-95';
+            if (label) label.textContent = 'Contact Verified';
+          } else {
+            verifyBtn.className = 'w-full min-h-[44px] rounded-full bg-surface border border-outline text-on-surface hover:bg-surface-card font-label text-label-md inline-flex items-center justify-center gap-xs transition-colors duration-state-change ease-state-change active:scale-95';
+            if (label) label.textContent = 'Mark Contact as Verified';
+          }
+        });
+      }
+    })();
+  </script>
+
+
+</body></html>

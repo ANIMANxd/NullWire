@@ -166,3 +166,26 @@ Every coding agent working on this repository MUST follow this workflow:
    - Client TS/UI: `cd client && pnpm typecheck && pnpm test && pnpm build`
    - Confirm zero new lint/type errors and zero skipped failing tests.
 6. **Update `PROGRESS.md`:** Append a concise summary of what was implemented, files touched, test results, and any known follow-ups at the end of every completed prompt.
+
+---
+
+## 8. Canonical UI & Design System Rules (Stitch Integration)
+
+Reference designs live in `docs/design/` (`nullwire_design_system.md` + 6 screen HTML exports). Every UI component in `client/src/ui/` MUST obey these rules:
+
+1. **Strict Visual Fidelity:**
+   - Use ONLY the semantic Tailwind v4 tokens defined in `client/src/app.css` (mapped 1:1 from `docs/design/nullwire_design_system.md`). Do not invent arbitrary hex colors.
+   - Zero `backdrop-blur`, zero glassmorphism, zero heavy drop shadows, zero neon glows. Use solid surfaces (`#090A0C` -> `#121418` -> `#191C22`) and crisp `1px` hairline borders (`#242830` / `#22262E`).
+   - Always apply `tabular-nums` (`font-mono`) on timestamps, RTT telemetry, file sizes, transfer speeds, safety numbers, and unread counts.
+2. **Zero External CDN / Privacy Leaks:**
+   - NEVER include `cdn.tailwindcss.com`, `fonts.googleapis.com`, or `lh3.googleusercontent.com` URLs anywhere in `client/`.
+   - Bundle `Inter` and `JetBrains Mono` locally via `@fontsource-variable/inter` and `@fontsource-variable/jetbrains-mono`.
+   - Replace all Material Symbols font glyphs with a single self-contained inline SVG icon component (`client/src/ui/icons/Icon.svelte`) covering only the icons used in the app (~35 icons, <5 KB gzipped).
+3. **Real-Device Responsive Adaptation (Replacing Stitch Fixed Heights):**
+   - Replace Stitch's `min-h-[884px]` / `min-h-[1024px]` with `h-dvh` (`100dvh`) and apply iOS PWA safe-area padding (`pt-[env(safe-area-inset-top)]`, `pb-[env(safe-area-inset-bottom)]`) on headers, bottom tab bars, and composers.
+   - Breakpoints:
+     - **Mobile (`< 768px`):** Single-pane stack matching `nullwire_chats`, `nullwire_aarav_chat`, `nullwire_video_call`, `nullwire_add_friend`, `nullwire_vault_privacy` (with 3-tab bottom bar `Chats | Calls | Vault`).
+     - **Tablet (`768px–1199px`):** 2-pane (`300px` sidebar + `1fr` active chat; inspector opens as slide-over sheet).
+     - **Desktop (`>= 1200px`):** Full 3-column shell matching `nullwire_desktop_1440x900` (`300px | minmax(0, 1fr) | 300px` collapsible right inspector).
+4. **Unscreened Flows (Onboarding, Calls History, Create Group):**
+   - Style First-Run Onboarding, Calls History tab, and Create Group modal using the exact same NullWire surface hierarchy (`bg-surface`, `bg-surface-elevated` rounded-lg/xl cards, `border-outline`, `bg-primary text-on-primary` pill CTAs, `font-mono` technical subtitles).

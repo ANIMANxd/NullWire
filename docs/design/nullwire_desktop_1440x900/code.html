@@ -1,0 +1,526 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NullWire — Desktop (1440x900)</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#22C55E',
+        'on-primary': '#090A0C',
+        'primary-container': '#0F291A',
+        'on-primary-container': '#6BFF8F',
+        'warning': '#F59E0B',
+        'on-warning': '#090A0C',
+        'warning-container': '#2A1B05',
+        'on-warning-container': '#FFB95F',
+        'danger': '#EF4444',
+        'on-danger': '#090A0C',
+        'surface': '#090A0C',
+        'surface-video': '#0D1014',
+        'surface-sidebar': '#0F1115',
+        'surface-elevated': '#121418',
+        'surface-card': '#191C22',
+        'surface-active-row': '#191D24',
+        'surface-segment-active': '#1F242D',
+        'qr-frame': '#FFFFFF',
+        'on-qr-frame': '#090A0C',
+        'bubble-incoming': '#161920',
+        'bubble-outgoing': '#142B22',
+        'on-surface': '#F4F5F7',
+        'on-surface-muted': '#8E95A2',
+        'outline': '#242830',
+        'outline-desktop': '#22262E',
+        'outline-subtle': '#1A1D24',
+        'outline-outgoing': '#1E4635',
+        'outline-pip': '#2D333D',
+        'member-sky': '#38BDF8',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <!-- 3-Column Desktop Shell (300px | 1fr | 300px) -->
+  <div id="desktop-shell" class="min-h-[1024px] w-full bg-surface text-on-surface grid" style="grid-template-columns: 300px minmax(0, 1fr) 300px;" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- 1. Left Sidebar (300px fixed, #0F1115, 1px right border #22262E) -->
+    <aside class="min-h-[1024px] bg-surface-sidebar border-r border-outline-desktop flex flex-col justify-between" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <div class="flex flex-col min-h-0 flex-1">
+        <!-- Sidebar Top Bar -->
+        <header class="px-lg flex items-center justify-between gap-sm border-b border-outline-desktop" style="height: 60px;">
+          <div class="flex items-center gap-sm min-w-0">
+            <span data-design-text-token="headline-lg" class="font-headline text-headline-lg text-on-surface tracking-tight">NullWire</span>
+            <div class="inline-flex items-center gap-xs px-sm py-xs rounded-sm bg-bubble-incoming border border-outline-desktop shrink-0">
+              <span class="w-1.5 h-1.5 rounded-full bg-primary shrink-0"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums whitespace-nowrap">RELAY 14ms</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-xs shrink-0">
+            <a href="../nullwire-add-friend/NullWireAddFriend.html" aria-label="Pair device or add friend via QR" class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-bubble-incoming border border-outline-desktop text-on-surface-muted hover:text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change">
+              <span class="material-symbols-outlined" style="font-size: 16px;" aria-hidden="true">qr_code_scanner</span>
+            </a>
+            <a href="../nullwire-vault/NullWireVault.html" aria-label="Vault and privacy settings" class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-bubble-incoming border border-outline-desktop text-on-surface-muted hover:text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change">
+              <span class="material-symbols-outlined" style="font-size: 16px;" aria-hidden="true">settings</span>
+            </a>
+          </div>
+        </header>
+
+        <!-- Local Encrypted Search Input -->
+        <div class="px-md py-md border-b border-outline-subtle">
+          <form role="search" onsubmit="return false;" class="flex items-center gap-sm w-full rounded-DEFAULT bg-bubble-incoming border border-outline-desktop px-md h-9 focus-within:border-on-surface-muted transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 16px;" aria-hidden="true">search</span>
+            <input type="search" aria-label="Search local vault" placeholder="Search local vault..." class="w-full bg-transparent border-none p-0 font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:ring-0 focus:outline-none">
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted shrink-0">⌘K</span>
+          </form>
+        </div>
+
+        <!-- Conversation List -->
+        <nav aria-label="Encrypted conversations" class="flex-1 overflow-y-auto divide-y divide-outline-subtle">
+          <!-- Selected: Weekend Goa Crew (#191D24 highlight + 2px emerald left indicator) -->
+          <a href="#weekend-goa-crew" aria-current="page" class="flex items-center gap-md px-md py-md bg-surface-active-row border-l-2 border-primary min-h-[64px]">
+            <div class="w-10 h-10 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">WG</span>
+            </div>
+            <div class="min-w-0 flex-1 flex flex-col gap-xs">
+              <div class="flex items-center justify-between gap-xs">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Weekend Goa Crew</span>
+                  <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 14px;" aria-hidden="true">group</span>
+                </div>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-primary tabular-nums shrink-0">11:42</span>
+              </div>
+              <div class="flex items-center justify-between gap-xs">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">Rohan: beach_raw_clips.zip</span>
+                <span data-design-text-token="mono-sm" class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-primary text-on-primary font-mono text-mono-sm tabular-nums shrink-0">3</span>
+              </div>
+            </div>
+          </a>
+
+          <!-- Aarav -->
+          <a href="../nullwire-chat-aarav/NullWireChatAarav.html" class="flex items-center gap-md px-md py-md hover:bg-bubble-incoming transition-colors duration-state-change ease-state-change min-h-[64px]">
+            <div class="w-10 h-10 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">AR</span>
+            </div>
+            <div class="min-w-0 flex-1 flex flex-col gap-xs">
+              <div class="flex items-center justify-between gap-xs">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Aarav</span>
+                  <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified">verified_user</span>
+                </div>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">11:18</span>
+              </div>
+              <div class="flex items-center justify-between gap-xs">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">Voice note • 0:24</span>
+                <span data-design-text-token="mono-sm" class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-primary text-on-primary font-mono text-mono-sm tabular-nums shrink-0">1</span>
+              </div>
+            </div>
+          </a>
+
+          <!-- Meera -->
+          <a href="#meera" class="flex items-center gap-md px-md py-md hover:bg-bubble-incoming transition-colors duration-state-change ease-state-change min-h-[64px]">
+            <div class="w-10 h-10 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">MK</span>
+            </div>
+            <div class="min-w-0 flex-1 flex flex-col gap-xs">
+              <div class="flex items-center justify-between gap-xs">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Meera</span>
+                  <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified">verified_user</span>
+                </div>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">10:05</span>
+              </div>
+              <div class="flex items-center justify-between gap-xs">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">Photo • 142 KB</span>
+                <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 15px;" aria-label="Delivered">done_all</span>
+              </div>
+            </div>
+          </a>
+
+          <!-- Dev -->
+          <a href="#dev" class="flex items-center gap-md px-md py-md hover:bg-bubble-incoming transition-colors duration-state-change ease-state-change min-h-[64px]">
+            <div class="w-10 h-10 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">DV</span>
+            </div>
+            <div class="min-w-0 flex-1 flex flex-col gap-xs">
+              <div class="flex items-center justify-between gap-xs">
+                <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Dev</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">09:40</span>
+              </div>
+              <div class="flex items-center justify-between gap-xs">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">Waiting for archive.zip...</span>
+                <span class="material-symbols-outlined text-warning shrink-0" style="font-size: 15px;" aria-label="Queued offline">schedule</span>
+              </div>
+            </div>
+          </a>
+
+          <!-- Priya -->
+          <a href="#priya" class="flex items-center gap-md px-md py-md hover:bg-bubble-incoming transition-colors duration-state-change ease-state-change min-h-[64px]">
+            <div class="w-10 h-10 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">PS</span>
+            </div>
+            <div class="min-w-0 flex-1 flex flex-col gap-xs">
+              <div class="flex items-center justify-between gap-xs">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Priya</span>
+                  <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified">verified_user</span>
+                </div>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted shrink-0">Yesterday</span>
+              </div>
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">Locked in for tonight!</span>
+            </div>
+          </a>
+        </nav>
+      </div>
+
+      <!-- Bottom Pinned Mini Status Bar -->
+      <footer class="px-md py-md border-t border-outline-desktop bg-surface-sidebar flex items-center gap-xs">
+        <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px;" aria-hidden="true">cloud_off</span>
+        <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted truncate">Zero Server Storage • Google Drive Delta Synced (Wi-Fi)</span>
+      </footer>
+    </aside>
+
+    <!-- 2. Center Active Chat Column (flex-1, #090A0C) -->
+    <main class="min-h-[1024px] bg-surface flex flex-col min-w-0" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <!-- Chat Header (60px) -->
+      <header class="px-xl flex items-center justify-between gap-md border-b border-outline-desktop shrink-0" style="height: 60px;">
+        <div class="min-w-0 flex flex-col">
+          <div class="flex items-center gap-sm">
+            <h1 data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Weekend Goa Crew</h1>
+            <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 15px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified group encryption">verified_user</span>
+          </div>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums truncate">
+            5 members • 9 linked devices • Client Fan-Out E2EE
+          </span>
+        </div>
+
+        <div class="flex items-center gap-xs shrink-0">
+          <a href="../nullwire-video-call/NullWireVideoCall.html" aria-label="Start encrypted voice call" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-bubble-incoming border border-outline-desktop text-on-surface-muted hover:text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined" style="font-size: 18px;" aria-hidden="true">call</span>
+          </a>
+          <a href="../nullwire-video-call/NullWireVideoCall.html" aria-label="Start encrypted video call" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-bubble-incoming border border-outline-desktop text-on-surface-muted hover:text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined" style="font-size: 19px;" aria-hidden="true">videocam</span>
+          </a>
+          <button id="btn-toggle-inspector" type="button" aria-label="Toggle info panel" aria-pressed="true" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-surface-active-row border border-outline-desktop text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined" style="font-size: 18px;" aria-hidden="true">dock_to_right</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Message Feed -->
+      <div class="flex-1 px-xl py-lg flex flex-col gap-lg overflow-y-auto">
+
+        <!-- Message 1: Rohan (Text) -->
+        <div class="flex items-start gap-md max-w-2xl">
+          <div class="w-9 h-9 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0 mt-xs">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface">RH</span>
+          </div>
+          <div class="rounded-md rounded-tl-sm bg-bubble-incoming border border-outline-desktop px-lg py-md flex flex-col gap-xs">
+            <div class="flex items-center justify-between gap-lg">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-member-sky">Rohan</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">11:32</span>
+            </div>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-on-surface text-pretty">
+              Dropping the unedited drone clips from Palolem before we head to dinner. Direct P2P is fast over this fiber link.
+            </p>
+          </div>
+        </div>
+
+        <!-- Message 2: Meera (Compressed WebP Photo Grid) -->
+        <div class="flex items-start gap-md max-w-xl">
+          <div class="w-9 h-9 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0 mt-xs">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface">MK</span>
+          </div>
+          <div class="rounded-md rounded-tl-sm bg-bubble-incoming border border-outline-desktop p-md flex flex-col gap-sm">
+            <div class="flex items-center justify-between gap-lg">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-warning">Meera</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">11:36</span>
+            </div>
+            <div class="grid grid-cols-2 gap-sm">
+              <div class="rounded-DEFAULT overflow-hidden border border-outline-subtle">
+                <img src="https://lh3.googleusercontent.com/aida/ALJJyrBXmomlOtt5aC-9KyXh7j2pgPv5TAJ7A3N-OXGHt4afEilTZd9QyVvcXOO6BHFgzKxjnY5KO6I-QW7BVniw1vbZq4E_dCk-mksom6djqVD3NNw_rVky3pltzbQelAa80HfgTKVa1jtv27i2MkAKESW7P9e76I4ryS0FRfsmFOb-8wxmFFy-Jj2uvAAUfOtT3L3xlzRXWIhEJLfX47zCrkpcJ8y07sVxiWx9GCagvxRBFDnyPFZxtkHesg" alt="Twilight waves on Goa beach" class="w-48 h-32 object-cover block">
+              </div>
+              <div class="rounded-DEFAULT overflow-hidden border border-outline-subtle">
+                <img src="https://lh3.googleusercontent.com/aida/ALJJyrDHp8PzYxxmOnYkGHUbiIAUIX4nruzZHkVVM3eSZ3u93IhbDj8BthKJ4Phc-KlejV5pqbmlkcPUxyYznJKR42CN5ZWNxgyN5Ts88zsT3jYLY-1kzu0Ke5tuCHQncT-czxfXR-hCZaxP6fATqQlTu00kZbFJayfZR9Px9nBZS8Sfbhqa5wqAcubzF48YxGJ_86eM3p6p82xLAxo3MTKr8N99G4GHHSI8ximTrmpndngACkPcDK7dpJe5uI4D" alt="Scooter parked under palm trees" class="w-48 h-32 object-cover block">
+              </div>
+            </div>
+            <div class="flex items-center justify-between">
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">2 photos • WebP • 284 KB • E2EE</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Message 3: Aarav (Opus Voice Note Waveform) -->
+        <div class="flex items-start gap-md max-w-md">
+          <div class="w-9 h-9 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0 mt-xs">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface">AR</span>
+          </div>
+          <div class="w-80 rounded-md rounded-tl-sm bg-bubble-incoming border border-outline-desktop px-lg py-md flex flex-col gap-sm">
+            <div class="flex items-center justify-between gap-lg">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-primary">Aarav</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">11:39</span>
+            </div>
+            <div class="flex items-center gap-sm">
+              <button type="button" aria-label="Play voice note" class="w-9 h-9 rounded-full bg-primary text-on-primary flex items-center justify-center shrink-0">
+                <span class="material-symbols-outlined" style="font-size: 20px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">play_arrow</span>
+              </button>
+              <div class="flex-1 flex items-center gap-xs h-6" aria-hidden="true">
+                <span class="w-1 h-2.5 rounded-full bg-primary"></span>
+                <span class="w-1 h-4 rounded-full bg-primary"></span>
+                <span class="w-1 h-5 rounded-full bg-primary"></span>
+                <span class="w-1 h-3 rounded-full bg-primary"></span>
+                <span class="w-1 h-6 rounded-full bg-primary"></span>
+                <span class="w-1 h-3.5 rounded-full bg-outline-desktop"></span>
+                <span class="w-1 h-5 rounded-full bg-outline-desktop"></span>
+                <span class="w-1 h-4 rounded-full bg-outline-desktop"></span>
+                <span class="w-1 h-2.5 rounded-full bg-outline-desktop"></span>
+                <span class="w-1 h-4 rounded-full bg-outline-desktop"></span>
+                <span class="w-1 h-3 rounded-full bg-outline-desktop"></span>
+              </div>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface tabular-nums shrink-0">0:24</span>
+              <span data-design-text-token="mono-sm" class="px-xs rounded-sm bg-surface-card border border-outline-desktop font-mono text-mono-sm text-on-surface-muted shrink-0">Opus</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Message 4: Active Direct P2P WebRTC File Transfer Card -->
+        <div class="flex items-start gap-md max-w-md">
+          <div class="w-9 h-9 rounded-full bg-surface-card border border-outline-desktop flex items-center justify-center shrink-0 mt-xs">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface">RH</span>
+          </div>
+          <div class="w-96 rounded-md rounded-tl-sm bg-bubble-outgoing border border-outline-outgoing p-md flex flex-col gap-sm">
+            <div class="flex items-center justify-between gap-sm">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-member-sky">Rohan</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">11:42</span>
+            </div>
+            <div class="flex items-center gap-sm">
+              <div class="w-10 h-10 rounded-sm bg-primary-container border border-outline-outgoing flex items-center justify-center shrink-0 text-primary">
+                <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">folder_zip</span>
+              </div>
+              <div class="min-w-0 flex-1 flex flex-col gap-xs">
+                <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface truncate">beach_raw_clips.zip</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">240 MB • Direct P2P 11.2 MB/s</span>
+              </div>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-primary tabular-nums shrink-0">74%</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface border border-outline-outgoing overflow-hidden" role="progressbar" aria-valuenow="74" aria-valuemin="0" aria-valuemax="100" aria-label="beach_raw_clips.zip download progress">
+              <div class="h-full bg-primary rounded-full" style="width: 74%;"></div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- Bottom Composer -->
+      <footer class="px-xl py-md border-t border-outline-desktop bg-surface shrink-0">
+        <form onsubmit="return false;" class="flex items-center gap-sm rounded-md bg-bubble-incoming border border-outline-desktop px-md py-sm focus-within:border-on-surface-muted transition-colors duration-state-change ease-state-change">
+          <button type="button" aria-label="Attach encrypted file" class="inline-flex items-center justify-center w-8 h-8 rounded-full text-on-surface-muted hover:text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change shrink-0">
+            <span class="material-symbols-outlined" style="font-size: 19px;" aria-hidden="true">attach_file</span>
+          </button>
+          <input type="text" aria-label="Write an encrypted message" placeholder="Write an encrypted message... Enter to send" class="flex-1 bg-transparent border-none p-0 font-body text-body-md text-on-surface placeholder:text-on-surface-muted focus:ring-0 focus:outline-none">
+          <button type="button" aria-label="Record voice note" class="inline-flex items-center justify-center w-8 h-8 rounded-full text-on-surface-muted hover:text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change shrink-0">
+            <span class="material-symbols-outlined" style="font-size: 19px;" aria-hidden="true">mic</span>
+          </button>
+          <button type="submit" aria-label="Send encrypted message" class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-primary text-on-primary hover:opacity-90 transition-opacity duration-state-change ease-state-change shrink-0">
+            <span class="material-symbols-outlined" style="font-size: 18px;" aria-hidden="true">arrow_upward</span>
+          </button>
+        </form>
+      </footer>
+    </main>
+
+    <!-- 3. Collapsible Right Inspector Panel (300px fixed, #0F1115, 1px left border #22262E) -->
+    <aside id="right-inspector" aria-label="Conversation security and media inspector" class="min-h-[1024px] bg-surface-sidebar border-l border-outline-desktop p-lg flex flex-col gap-lg overflow-y-auto" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+      <!-- Section 1: Encryption Status -->
+      <section aria-label="Encryption Status" class="flex flex-col gap-sm">
+        <h2 data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-muted uppercase tracking-wider">Encryption Status</h2>
+        <div class="rounded-md bg-bubble-outgoing border border-outline-outgoing p-md flex flex-col gap-md">
+          <div class="flex items-start gap-sm">
+            <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 20px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">verified_user</span>
+            <div class="flex flex-col gap-xs">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">Double Ratchet E2EE Active</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted">X25519 • XChaCha20-Poly1305</span>
+            </div>
+          </div>
+          <a href="../nullwire-add-friend/NullWireAddFriend.html" class="w-full min-h-[36px] rounded-full bg-surface border border-outline-outgoing text-primary hover:bg-primary-container font-label text-label-md inline-flex items-center justify-center transition-colors duration-state-change ease-state-change">
+            <span data-design-text-token="label-md">View Safety Numbers</span>
+          </a>
+        </div>
+      </section>
+
+      <!-- Section 2: Active P2P Transfers -->
+      <section aria-label="Active P2P Transfers" class="flex flex-col gap-sm">
+        <h2 data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-muted uppercase tracking-wider">Active P2P Transfers</h2>
+        <div class="rounded-md bg-bubble-incoming border border-outline-desktop p-md flex flex-col gap-sm">
+          <div class="flex items-center justify-between gap-xs">
+            <div class="flex items-center gap-xs">
+              <span class="w-1.5 h-1.5 rounded-full bg-primary shrink-0"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface">Direct ICE • Zero Relay Load</span>
+            </div>
+          </div>
+          <div class="flex items-center justify-between gap-xs">
+            <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">beach_raw_clips.zip</span>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-primary tabular-nums shrink-0">74%</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: Members (5) -->
+      <section aria-label="Members" class="flex flex-col gap-sm">
+        <h2 data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-muted uppercase tracking-wider">Members (5)</h2>
+        <ul class="rounded-md bg-bubble-incoming border border-outline-desktop divide-y divide-outline-subtle">
+          <li class="px-md py-sm flex items-center justify-between gap-sm">
+            <div class="flex items-center gap-xs min-w-0">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface truncate">Aarav</span>
+              <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified">verified_user</span>
+            </div>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">2 devices</span>
+          </li>
+          <li class="px-md py-sm flex items-center justify-between gap-sm">
+            <div class="flex items-center gap-xs min-w-0">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface truncate">Rohan</span>
+              <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified">verified_user</span>
+            </div>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">2 devices</span>
+          </li>
+          <li class="px-md py-sm flex items-center justify-between gap-sm">
+            <div class="flex items-center gap-xs min-w-0">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface truncate">Meera</span>
+              <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified">verified_user</span>
+            </div>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">2 devices</span>
+          </li>
+          <li class="px-md py-sm flex items-center justify-between gap-sm">
+            <div class="flex items-center gap-xs min-w-0">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface truncate">Dev</span>
+              <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified">verified_user</span>
+            </div>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">1 device</span>
+          </li>
+          <li class="px-md py-sm flex items-center justify-between gap-sm">
+            <div class="flex items-center gap-xs min-w-0">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface truncate">You (Kabir)</span>
+              <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified">verified_user</span>
+            </div>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">2 devices</span>
+          </li>
+        </ul>
+      </section>
+
+      <!-- Section 4: Shared Encrypted Media (3x2 grid) -->
+      <section aria-label="Shared Encrypted Media" class="flex flex-col gap-sm">
+        <h2 data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface-muted uppercase tracking-wider">Shared Encrypted Media</h2>
+        <div class="grid grid-cols-3 gap-xs">
+          <div class="rounded-sm overflow-hidden border border-outline-desktop">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrB9yEbafXs6vdrZrgO3CCkFVx9L4ojHBHroWXhctTCElaizY83cxguA4GBhecAmyrNtNmH9sIMm-Y3HYIXy_-V6AoXCB6Tke09GzSTnWmUdnsyx3ziytP0KASMl48EEi2xd-PWKKIQ2vwQAm0GYSjETw76AiFGdIKdYBXcbcz1VmpqJ-TLeWSFb1AWWJK5M5VZmyMu3nVkErGAG-aTBB-gskSjSrwoWIChiU4wWMzCv3aCMG90" alt="Sunset cafe thumbnail" class="w-full h-16 object-cover block">
+          </div>
+          <div class="rounded-sm overflow-hidden border border-outline-desktop">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrBXmomlOtt5aC-9KyXh7j2pgPv5TAJ7A3N-OXGHt4afEilTZd9QyVvcXOO6BHFgzKxjnY5KO6I-QW7BVniw1vbZq4E_dCk-mksom6djqVD3NNw_rVky3pltzbQelAa80HfgTKVa1jtv27i2MkAKESW7P9e76I4ryS0FRfsmFOb-8wxmFFy-Jj2uvAAUfOtT3L3xlzRXWIhEJLfX47zCrkpcJ8y07sVxiWx9GCagvxRBFDnyPFZxtkHesg" alt="Goa beach waves thumbnail" class="w-full h-16 object-cover block">
+          </div>
+          <div class="rounded-sm overflow-hidden border border-outline-desktop">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrDHp8PzYxxmOnYkGHUbiIAUIX4nruzZHkVVM3eSZ3u93IhbDj8BthKJ4Phc-KlejV5pqbmlkcPUxyYznJKR42CN5ZWNxgyN5Ts88zsT3jYLY-1kzu0Ke5tuCHQncT-czxfXR-hCZaxP6fATqQlTu00kZbFJayfZR9Px9nBZS8Sfbhqa5wqAcubzF48YxGJ_86eM3p6p82xLAxo3MTKr8N99G4GHHSI8ximTrmpndngACkPcDK7dpJe5uI4D" alt="Scooter under palms thumbnail" class="w-full h-16 object-cover block">
+          </div>
+          <div class="rounded-sm overflow-hidden border border-outline-desktop">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrDtdGGUaUI-5qfP_eRUsCaGmCsKxWkejiIGd-5fDMOEjsUq5BkAm1DwjM9X427UDS6FdYgPFO6rf9i3wPb9_te9wz2moEjiFM079jzZ6A6tMFF2ltEpxacVplsRGGDWjX-lEIBXi6vuQVFSgRMZGs154btLogmP27HRzHDJV--QquxO65AFDD7HRHSq1TWKdBYY6AQcreP1UotX7bLeYMFkzfj2ZPAZLWADsCAazuIKxT3lVoXn2WbzSV4" alt="Aerial coastline thumbnail" class="w-full h-16 object-cover block">
+          </div>
+          <div class="rounded-sm overflow-hidden border border-outline-desktop">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrBXmomlOtt5aC-9KyXh7j2pgPv5TAJ7A3N-OXGHt4afEilTZd9QyVvcXOO6BHFgzKxjnY5KO6I-QW7BVniw1vbZq4E_dCk-mksom6djqVD3NNw_rVky3pltzbQelAa80HfgTKVa1jtv27i2MkAKESW7P9e76I4ryS0FRfsmFOb-8wxmFFy-Jj2uvAAUfOtT3L3xlzRXWIhEJLfX47zCrkpcJ8y07sVxiWx9GCagvxRBFDnyPFZxtkHesg" alt="Dusk shoreline thumbnail" class="w-full h-16 object-cover block">
+          </div>
+          <div class="rounded-sm overflow-hidden border border-outline-desktop">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrB9yEbafXs6vdrZrgO3CCkFVx9L4ojHBHroWXhctTCElaizY83cxguA4GBhecAmyrNtNmH9sIMm-Y3HYIXy_-V6AoXCB6Tke09GzSTnWmUdnsyx3ziytP0KASMl48EEi2xd-PWKKIQ2vwQAm0GYSjETw76AiFGdIKdYBXcbcz1VmpqJ-TLeWSFb1AWWJK5M5VZmyMu3nVkErGAG-aTBB-gskSjSrwoWIChiU4wWMzCv3aCMG90" alt="Coastal table thumbnail" class="w-full h-16 object-cover block">
+          </div>
+        </div>
+      </section>
+
+    </aside>
+
+  </div>
+
+  <script>
+    (function () {
+      var toggleBtn = document.getElementById('btn-toggle-inspector');
+      var inspector = document.getElementById('right-inspector');
+      var shell = document.getElementById('desktop-shell');
+      if (toggleBtn && inspector && shell) {
+        toggleBtn.addEventListener('click', function () {
+          var open = toggleBtn.getAttribute('aria-pressed') === 'true';
+          var next = !open;
+          toggleBtn.setAttribute('aria-pressed', String(next));
+          inspector.hidden = !next;
+          shell.style.gridTemplateColumns = next ? '300px minmax(0, 1fr) 300px' : '300px minmax(0, 1fr)';
+        });
+      }
+    })();
+  </script>
+
+
+</body></html>

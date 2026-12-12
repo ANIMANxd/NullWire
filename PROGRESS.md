@@ -123,3 +123,34 @@ Toolchain: node v24.12.0, pnpm 12.5.1.
 - Prompt 05: wire X3DH/ratchet envelopes into `MSG_SEND` payloads and contact exchange (initiator identity X25519 pub comes from the verified contact record).
 - Prompt 06: media chunk primitives are the per-chunk API for WebRTC file streaming; buffered `encryptMedia` suits ≤2 MB relay-lane media.
 - Design choices worth noting: root/chain steps are HKDF-based (not Signal's HMAC-split) per Prompt 03's domain-separation requirement — internally consistent on both peers, primitives remain audited libsodium only; `memzero` is a `fill(0)` (portable, pre-init safe) with identical observable semantics to libsodium's.
+
+## Milestone 4 — Prompt 04: Encrypted Local Storage & Dedicated Crypto/Storage Web Worker
+
+**Date:** 2026-12-12 · **Status:** Complete. All verification commands pass.
+
+### What was implemented
+
+- **`client/src/storage/keyVault.ts`** — Local Storage Master Key (32B) custody: passwordless fast-unlock wrapping it with a **non-extractable** WebCrypto AES-GCM key persisted in IndexedDB (`CryptoKey` handle; asserted `extractable === false` in tests), plus optional passphrase/PIN protection (Argon2id `deriveVaultKey` + AEAD-sealed copy, fresh salt). `KeyringHook` interface + `setKeyringHook` expose the Tauri OS-keyring integration point for Prompt 10. `lock()` zeroes the in-memory copy; `getMasterKey()` hands out copies only (worker-internal).
+- **`client/src/storage/db.ts`** — `VaultDatabase` over a raw-record backend (`backend.ts`): **SQLite-WASM via `opfs-sahpool` VFS** (attempted first in worker contexts with OPFS — no COOP/COEP — executing the full domain DDL), then **IndexedDB**, then **in-memory** (Node/Vitest). Versioned idempotent migrations (`schema_migrations`) with tables `identity_state`, `contacts`, `peer_devices`, `conversations`, `messages`, `outbox`, `sync_state`; index `(conversation_id, created_at DESC, id)`; strict cursor pagination `getMessagesPage(convId, beforeTs, limit = 30)`. Sensitive fields (identity blob, display names, titles/previews, message payloads, peer session state, outbox frames) are sealed per-row with the master key (AD binds `table:key`); ids/timestamps/status/public keys remain queryable plaintext columns. Wrong-key reopen fails cleanly (`VaultUnlockError` via an encrypted probe row). Single-tab coordination via Web Locks (`nullwire-vault-lock`, `ifAvailable` → clean `VaultLockError` for a second tab; `close()` awaits lock release so reopen is deterministic).
+- **`client/src/storage/mediaStore.ts`** — encrypted media files sealed with the master key (AD binds content hash) stored as `/media/<blake2b>.enc` in OPFS, falling back to IndexedDB blobs, then memory. Content-addressed (dedup by BLAKE2b-256 of plaintext), LRU quota guard (default 256 MiB, oldest evicted + wiped), `get`/`getBlob`/revocable `getObjectUrl`. Media bytes never enter SQLite.
+- **`client/src/workers/vaultService.ts` + `vault.worker.ts` + `vaultClient.ts`** — `VaultHost` (unlock flows: masterKeyHex for tests, passwordless, passphrase/PIN, explicit first-run create) owns one `VaultService`: identity generation (only public bundle crosses RPC), contacts/conversations/messages/outbox/sync CRUD, media put/get, and X3DH + Double Ratchet session custody (`initiateSession`/`respondSession`/`encryptMessage`/`decryptMessage`, sessions persisted only encrypted in `peer_devices`, reloaded across restarts). `vault.worker.ts` is a thin adapter (binary `mediaGet` results transfer their buffer back zero-copy); `VaultClient` is the typed promise RPC client with explicit `transfer` support for binary params. The UI thread never touches SQLite/OPFS/keys by construction.
+- **Build config:** `worker.format: 'es'` in `vite.config.ts` (required: the worker graph code-splits libsodium + lazily imported SQLite-WASM; IIFE format rejects that).
+
+### Files touched
+
+New: `client/src/storage/{backend,keyVault,db,mediaStore}.ts`, `client/src/workers/{vaultService,vaultClient,vault.worker}.ts`, tests `client/src/storage/__tests__/{db,keyVault,mediaStore}.test.ts`, `client/src/workers/__tests__/vaultService.test.ts`. Modified: `client/package.json`/`pnpm-lock.yaml` (+`@sqlite.org/sqlite-wasm@3.55.0-build1`), `client/vite.config.ts` (worker ES format), `PROGRESS.md`. Removed `src/storage/.gitkeep`, `src/workers/.gitkeep`.
+
+### Verification (actually run)
+
+Toolchain: node v24.12.0, pnpm 12.5.1.
+
+- **`pnpm typecheck`** → PASS (0 errors/0 warnings, strict TS).
+- **`pnpm test`** → PASS, **124/124 tests** (61 protocol + 41 crypto + 22 new). Mandatory coverage: full CRUD (contacts/conversations/peer devices/sync/identity), cursor pagination (35 messages → 30 + 5 across pages, cross-conversation isolation), outbox lifecycle (FIFO encrypted frames, attempt tracking, removal); **plaintext-leak audit** — canary `TOP_SECRET_CANARY_99182` placed in contact display names, conversation titles/previews, message text + filenames, outbox frame bytes, and peer session bytes appears **zero times** (text and hex forms) in `rawDump()` while still decrypting correctly through the API; **restart persistence** — close → reopen same backend+key decrypts all data, wrong key → `VaultUnlockError`. Also: migration idempotence, single-tab lock contention/release (fake Web Locks), non-extractable wrap key, passphrase/PIN unlock + wrong-secret rejection, keyring-hook custody, media dedup/LRU-eviction/tamper/wrong-key/quota, service-level X3DH+ratchet across two vault instances incl. encrypted session reload after restart, and VaultClient RPC over a loopback port.
+- **`pnpm build`** → PASS (placeholder UI bundle unchanged: JS gzip 11.51 kB). Additionally verified worker bundling by temporarily importing `vaultClient` from `main.ts` (reverted after): build emits `vault.worker` (587 kB), `sqlite3.wasm` (909 kB asset), and the OPFS async-proxy chunks, with the main bundle still ~12 kB gzip — so Prompt 05 can spawn the real worker.
+- Honest scope note: the SQLite-OPFS backend path itself is compile/bundle-verified but only *executed* in browser workers (Node/Vitest exercises the sanctioned IndexedDB→memory fallback chain by design; `navigator.locks` and OPFS in Node 24 were handled explicitly).
+
+### Known follow-ups / decisions
+
+- Prompt 05: transport (`wsClient` via VaultClient), QR pairing, and the chat UI — including the AGENTS.md §8 design system (semantic tokens in `app.css`, local Inter/JetBrains Mono fonts, inline SVG `Icon.svelte`, `h-dvh` + safe-area responsive breakpoints). None of the §8 UI work exists yet; `App.svelte` remains the placeholder.
+- Prompt 04 follow-up inside Prompt 05: first-run onboarding must call `VaultHost.init({create: true, passphrase?})` so the passwordless wrap + optional PIN/passphrase are set up on device.
+- The in-memory backend retains data across `close()` when the same instance is reopened — intentional for restart-persistence tests; production browsers use SQLite-OPFS or IndexedDB.

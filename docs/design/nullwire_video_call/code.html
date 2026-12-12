@@ -1,0 +1,210 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NullWire — Video Call</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#22C55E',
+        'on-primary': '#090A0C',
+        'primary-container': '#0F291A',
+        'on-primary-container': '#6BFF8F',
+        'warning': '#F59E0B',
+        'on-warning': '#090A0C',
+        'warning-container': '#2A1B05',
+        'on-warning-container': '#FFB95F',
+        'danger': '#EF4444',
+        'on-danger': '#090A0C',
+        'surface': '#090A0C',
+        'surface-video': '#0D1014',
+        'surface-sidebar': '#0F1115',
+        'surface-elevated': '#121418',
+        'surface-card': '#191C22',
+        'surface-active-row': '#191D24',
+        'surface-segment-active': '#1F242D',
+        'qr-frame': '#FFFFFF',
+        'on-qr-frame': '#090A0C',
+        'bubble-incoming': '#161920',
+        'bubble-outgoing': '#142B22',
+        'on-surface': '#F4F5F7',
+        'on-surface-muted': '#8E95A2',
+        'outline': '#242830',
+        'outline-desktop': '#22262E',
+        'outline-subtle': '#1A1D24',
+        'outline-outgoing': '#1E4635',
+        'outline-pip': '#2D333D',
+        'member-sky': '#38BDF8',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <!-- 1. Full-screen dark video canvas (#0D1014 atmospheric gradient) -->
+  <div class="min-h-[884px] w-full bg-gradient-to-b from-surface-video via-surface-elevated to-surface relative flex flex-col justify-between p-lg" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+    <!-- Subtle background peer portrait placeholder -->
+    <div class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none select-none pb-20">
+      <div class="w-28 h-28 rounded-full bg-surface-card border border-outline flex items-center justify-center mb-md">
+        <span data-design-text-token="headline-lg" class="font-headline text-headline-lg text-on-surface-muted">AR</span>
+      </div>
+      <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface">Aarav</span>
+      <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted mt-xs">Direct WebRTC stream</span>
+    </div>
+
+    <!-- Top Area: Status Bar + Floating PiP -->
+    <div class="relative z-10 flex flex-col gap-md">
+
+      <!-- 2. Top Status Bar -->
+      <header class="flex items-center justify-between gap-sm">
+        <!-- Left: E2EE • Aarav + mono call timer 08:42 -->
+        <div class="inline-flex items-center gap-xs px-md py-xs rounded-full bg-surface/85 border border-outline min-w-0">
+          <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 14px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">lock</span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-surface whitespace-nowrap">E2EE • Aarav</span>
+          <span class="text-outline" aria-hidden="true">|</span>
+          <span id="call-timer" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums whitespace-nowrap">08:42</span>
+        </div>
+
+        <!-- Right: Connection quality pill in JetBrains Mono -->
+        <div class="inline-flex items-center gap-xs px-md py-xs rounded-full bg-surface/85 border border-outline shrink-0">
+          <!-- COMPONENT: badge-dot -->
+          <span data-component-id="badge-dot" data-component-type="badge" data-component-variant="dot" role="status" aria-label="Direct peer-to-peer connection healthy" class="w-1.5 h-1.5 rounded-full bg-primary shrink-0"></span>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums whitespace-nowrap">P2P • 22ms • 480p</span>
+        </div>
+      </header>
+
+      <!-- 3. Floating Picture-in-Picture (PiP) Self-View (96x136px, rounded-16px, 1px #2D333D) -->
+      <div class="flex justify-end">
+        <div aria-label="Your camera preview" class="relative rounded-lg bg-surface-card border border-outline-pip overflow-hidden flex flex-col items-center justify-center" style="width: 96px; height: 136px;">
+          <span class="material-symbols-outlined text-on-surface-muted" style="font-size: 28px;" aria-hidden="true">person</span>
+          <div class="absolute bottom-sm left-sm">
+            <span data-design-text-token="label-sm" class="inline-flex items-center px-sm py-xs rounded-sm bg-surface/85 border border-outline font-label text-label-sm text-on-surface">You</span>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- 4. Bottom Floating Control Dock -->
+    <footer class="relative z-10 flex justify-center pb-sm">
+      <div role="toolbar" aria-label="Video call controls" class="inline-flex items-center gap-sm p-sm rounded-full bg-surface-elevated border border-outline">
+        <!-- Mute Microphone -->
+        <!-- COMPONENT: button-icon -->
+        <button id="btn-mic" data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Mute microphone" aria-pressed="false" class="inline-flex items-center justify-center rounded-full bg-surface-card border border-outline text-on-surface hover:border-on-surface-muted transition-colors duration-state-change ease-state-change active:scale-95" style="width: 52px; height: 52px;">
+          <span class="material-symbols-outlined" style="font-size: 22px;" aria-hidden="true">mic</span>
+        </button>
+
+        <!-- Toggle Camera (active state) -->
+        <!-- COMPONENT: button-icon -->
+        <button id="btn-cam" data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Turn camera off" aria-pressed="true" class="inline-flex items-center justify-center rounded-full bg-primary-container border border-outline-outgoing text-primary hover:opacity-90 transition-colors duration-state-change ease-state-change active:scale-95" style="width: 52px; height: 52px;">
+          <span class="material-symbols-outlined" style="font-size: 22px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">videocam</span>
+        </button>
+
+        <!-- Flip Front/Back Camera -->
+        <!-- COMPONENT: button-icon -->
+        <button id="btn-flip" data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Flip front or back camera" class="inline-flex items-center justify-center rounded-full bg-surface-card border border-outline text-on-surface hover:border-on-surface-muted transition-colors duration-state-change ease-state-change active:scale-95" style="width: 52px; height: 52px;">
+          <span class="material-symbols-outlined" style="font-size: 22px;" aria-hidden="true">flip_camera_ios</span>
+        </button>
+
+        <!-- Audio Output / Speaker -->
+        <!-- COMPONENT: button-icon -->
+        <button id="btn-speaker" data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Audio output speaker" aria-pressed="true" class="inline-flex items-center justify-center rounded-full bg-surface-card border border-outline text-on-surface hover:border-on-surface-muted transition-colors duration-state-change ease-state-change active:scale-95" style="width: 52px; height: 52px;">
+          <span class="material-symbols-outlined" style="font-size: 22px;" aria-hidden="true">volume_up</span>
+        </button>
+
+        <!-- End Call Hangup (crimson #EF4444) -->
+        <!-- COMPONENT: button-icon -->
+        <a href="../nullwire-chat-aarav/NullWireChatAarav.html" data-component-id="button-icon" data-component-type="button" data-component-variant="icon" aria-label="End encrypted video call" class="inline-flex items-center justify-center rounded-full bg-danger text-on-danger hover:opacity-90 transition-transform duration-state-change ease-state-change active:scale-95" style="width: 52px; height: 52px;">
+          <span class="material-symbols-outlined" style="font-size: 22px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">call_end</span>
+        </a>
+      </div>
+    </footer>
+
+  </div>
+
+  <script>
+    (function () {
+      var micBtn = document.getElementById('btn-mic');
+      if (micBtn) {
+        micBtn.addEventListener('click', function () {
+          var muted = micBtn.getAttribute('aria-pressed') === 'true';
+          micBtn.setAttribute('aria-pressed', String(!muted));
+          var icon = micBtn.querySelector('.material-symbols-outlined');
+          if (icon) icon.textContent = !muted ? 'mic_off' : 'mic';
+        });
+      }
+    })();
+  </script>
+
+
+</body></html>

@@ -1,0 +1,359 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NullWire — Chats</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#22C55E',
+        'on-primary': '#090A0C',
+        'primary-container': '#0F291A',
+        'on-primary-container': '#6BFF8F',
+        'warning': '#F59E0B',
+        'on-warning': '#090A0C',
+        'warning-container': '#2A1B05',
+        'on-warning-container': '#FFB95F',
+        'danger': '#EF4444',
+        'on-danger': '#090A0C',
+        'surface': '#090A0C',
+        'surface-video': '#0D1014',
+        'surface-sidebar': '#0F1115',
+        'surface-elevated': '#121418',
+        'surface-card': '#191C22',
+        'surface-active-row': '#191D24',
+        'surface-segment-active': '#1F242D',
+        'qr-frame': '#FFFFFF',
+        'on-qr-frame': '#090A0C',
+        'bubble-incoming': '#161920',
+        'bubble-outgoing': '#142B22',
+        'on-surface': '#F4F5F7',
+        'on-surface-muted': '#8E95A2',
+        'outline': '#242830',
+        'outline-desktop': '#22262E',
+        'outline-subtle': '#1A1D24',
+        'outline-outgoing': '#1E4635',
+        'outline-pip': '#2D333D',
+        'member-sky': '#38BDF8',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @keyframes relay-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    .relay-dot {
+      animation: relay-pulse 2s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <div class="min-h-[884px] w-full bg-surface text-on-surface flex flex-col" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+    <!-- 1. Top App Bar (compact, 56px) -->
+    <header class="sticky top-0 z-20 h-14 bg-surface border-b border-outline px-lg flex items-center justify-between gap-md">
+      <div class="flex items-center gap-md min-w-0">
+        <h1 class="font-headline text-headline-lg text-on-surface tracking-tight" data-design-text-token="headline-lg">NullWire</h1>
+        <div class="inline-flex items-center gap-xs px-sm py-xs rounded-sm bg-surface-elevated border border-outline shrink-0">
+          <!-- COMPONENT: badge-dot -->
+          <span data-component-id="badge-dot" data-component-type="badge" data-component-variant="dot" role="status" aria-label="Relay connected" class="w-1.5 h-1.5 rounded-full bg-primary relay-dot shrink-0"></span>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums whitespace-nowrap">RELAY • 18ms</span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-sm shrink-0">
+        <!-- COMPONENT: button-icon -->
+        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Scan QR code or add friend" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-surface-elevated border border-outline text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card active:scale-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+          <span class="material-symbols-outlined" style="font-size: 18px;" aria-hidden="true">qr_code_scanner</span>
+        </button>
+        <!-- COMPONENT: button-icon -->
+        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Settings" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-surface-elevated border border-outline text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card active:scale-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+          <span class="material-symbols-outlined" style="font-size: 18px;" aria-hidden="true">settings</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-1 flex flex-col pb-24">
+
+      <!-- 2. Search Bar (compact pill, #121418 surface) -->
+      <section class="px-lg pt-md pb-sm" aria-label="Local encrypted search">
+        <!-- COMPONENT: searchbar-standard -->
+        <form id="local-search-form" data-component-id="searchbar-standard" data-component-type="searchbar" data-component-variant="standard" role="search" class="flex items-center gap-sm w-full rounded-full bg-surface-elevated border border-outline px-md h-10 transition-colors duration-state-change ease-state-change focus-within:border-on-surface-muted" onsubmit="return false;">
+          <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 18px;" aria-hidden="true">search</span>
+          <input id="chat-search-input" type="search" aria-label="Search encrypted chats locally" placeholder="Search encrypted chats locally..." class="w-full bg-transparent border-none p-0 font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:ring-0 focus:outline-none">
+          <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 16px;" title="Zero-knowledge local index" aria-hidden="true">lock</span>
+        </form>
+      </section>
+
+      <!-- 3. Chat List (6 visible conversations, generous >=48px touch targets) -->
+      <section aria-label="Encrypted conversations" class="flex-1">
+        <!-- COMPONENT: list-two-line -->
+        <ul id="chat-list" data-component-id="list-two-line" data-component-type="list" data-component-variant="two-line" class="divide-y divide-outline-subtle">
+
+          <!-- Row 1: Group, pinned -->
+          <li class="chat-row" data-search="weekend goa crew rohan p2p">
+            <a href="#chat-goa" class="flex items-center gap-md px-lg py-md min-h-[68px] transition-colors duration-state-change ease-state-change hover:bg-surface-elevated active:bg-surface-card">
+              <!-- COMPONENT: avatar-initials -->
+              <div data-component-id="avatar-initials" data-component-type="avatar" data-component-variant="initials" role="img" aria-label="Weekend Goa Crew avatar" class="w-11 h-11 rounded-full bg-surface-card border border-outline flex items-center justify-center shrink-0">
+                <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">WG</span>
+              </div>
+              <div class="min-w-0 flex-1 flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Weekend Goa Crew</span>
+                    <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 15px;" aria-label="Group chat">group</span>
+                    <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 13px;" aria-label="Pinned">push_pin</span>
+                  </div>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-primary tabular-nums shrink-0">11:42</span>
+                </div>
+                <div class="flex items-center justify-between gap-sm">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface truncate">Rohan: Sending the raw clips via P2P...</span>
+                  <!-- COMPONENT: badge-numeric -->
+                  <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" role="status" aria-label="3 unread messages" class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-primary text-on-primary font-mono text-mono-sm tabular-nums shrink-0">
+                    <span data-design-text-token="mono-sm">3</span>
+                  </span>
+                </div>
+              </div>
+            </a>
+          </li>
+
+          <!-- Row 2: 1-to-1, verified -->
+          <li class="chat-row" data-search="aarav voice note">
+            <a href="#chat-aarav" class="flex items-center gap-md px-lg py-md min-h-[68px] transition-colors duration-state-change ease-state-change hover:bg-surface-elevated active:bg-surface-card">
+              <!-- COMPONENT: avatar-initials -->
+              <div data-component-id="avatar-initials" data-component-type="avatar" data-component-variant="initials" role="img" aria-label="Aarav avatar" class="w-11 h-11 rounded-full bg-surface-card border border-outline flex items-center justify-center shrink-0">
+                <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">AR</span>
+              </div>
+              <div class="min-w-0 flex-1 flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Aarav</span>
+                    <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 15px; font-variation-settings: &#39;FILL&#39; 1;" aria-label="Verified E2EE">verified_user</span>
+                  </div>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-primary tabular-nums shrink-0">11:18</span>
+                </div>
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs min-w-0 text-on-surface">
+                    <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 15px;" aria-hidden="true">mic</span>
+                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface tabular-nums truncate">Voice note • 0:24</span>
+                  </div>
+                  <!-- COMPONENT: badge-numeric -->
+                  <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" role="status" aria-label="1 unread message" class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-primary text-on-primary font-mono text-mono-sm tabular-nums shrink-0">
+                    <span data-design-text-token="mono-sm">1</span>
+                  </span>
+                </div>
+              </div>
+            </a>
+          </li>
+
+          <!-- Row 3: 1-to-1, Photo + delivered double-check -->
+          <li class="chat-row" data-search="meera photo 142 kb">
+            <a href="#chat-meera" class="flex items-center gap-md px-lg py-md min-h-[68px] transition-colors duration-state-change ease-state-change hover:bg-surface-elevated active:bg-surface-card">
+              <!-- COMPONENT: avatar-initials -->
+              <div data-component-id="avatar-initials" data-component-type="avatar" data-component-variant="initials" role="img" aria-label="Meera avatar" class="w-11 h-11 rounded-full bg-surface-card border border-outline flex items-center justify-center shrink-0">
+                <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">MK</span>
+              </div>
+              <div class="min-w-0 flex-1 flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Meera</span>
+                  </div>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">10:05</span>
+                </div>
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs min-w-0 text-on-surface-muted">
+                    <span class="material-symbols-outlined shrink-0" style="font-size: 15px;" aria-hidden="true">photo_camera</span>
+                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted tabular-nums truncate">Photo • 142 KB</span>
+                  </div>
+                  <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 16px;" aria-label="Delivered">done_all</span>
+                </div>
+              </div>
+            </a>
+          </li>
+
+          <!-- Row 4: 1-to-1, offline peer (amber queued icon) -->
+          <li class="chat-row" data-search="dev archive.zip waiting peer">
+            <a href="#chat-dev" class="flex items-center gap-md px-lg py-md min-h-[68px] transition-colors duration-state-change ease-state-change hover:bg-surface-elevated active:bg-surface-card">
+              <!-- COMPONENT: avatar-initials -->
+              <div data-component-id="avatar-initials" data-component-type="avatar" data-component-variant="initials" role="img" aria-label="Dev avatar" class="w-11 h-11 rounded-full bg-surface-card border border-outline flex items-center justify-center shrink-0">
+                <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">DV</span>
+              </div>
+              <div class="min-w-0 flex-1 flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Dev</span>
+                  </div>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">09:40</span>
+                </div>
+                <div class="flex items-center justify-between gap-sm">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">Waiting for peer to stream archive.zip...</span>
+                  <span class="material-symbols-outlined text-warning shrink-0" style="font-size: 16px;" aria-label="Queued offline">schedule</span>
+                </div>
+              </div>
+            </a>
+          </li>
+
+          <!-- Row 5: 1-to-1 -->
+          <li class="chat-row" data-search="priya locked in tonight">
+            <a href="#chat-priya" class="flex items-center gap-md px-lg py-md min-h-[68px] transition-colors duration-state-change ease-state-change hover:bg-surface-elevated active:bg-surface-card">
+              <!-- COMPONENT: avatar-initials -->
+              <div data-component-id="avatar-initials" data-component-type="avatar" data-component-variant="initials" role="img" aria-label="Priya avatar" class="w-11 h-11 rounded-full bg-surface-card border border-outline flex items-center justify-center shrink-0">
+                <span data-design-text-token="label-md" class="font-label text-label-md text-on-surface">PS</span>
+              </div>
+              <div class="min-w-0 flex-1 flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">Priya</span>
+                  </div>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted shrink-0">Yesterday</span>
+                </div>
+                <div class="flex items-center justify-between gap-sm">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">Locked in for tonight!</span>
+                </div>
+              </div>
+            </a>
+          </li>
+
+          <!-- Row 6: Self / Multi-device -->
+          <li class="chat-row" data-search="my linked devices synced locally zero cloud">
+            <a href="#chat-devices" class="flex items-center gap-md px-lg py-md min-h-[68px] transition-colors duration-state-change ease-state-change hover:bg-surface-elevated active:bg-surface-card">
+              <!-- COMPONENT: avatar-icon -->
+              <div data-component-id="avatar-icon" data-component-type="avatar" data-component-variant="icon" role="img" aria-label="My Linked Devices avatar" class="w-11 h-11 rounded-full bg-surface-elevated border border-outline flex items-center justify-center shrink-0 text-on-surface-muted">
+                <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">devices</span>
+              </div>
+              <div class="min-w-0 flex-1 flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs min-w-0">
+                    <span data-design-text-token="title-md" class="font-title text-title-md text-on-surface truncate">My Linked Devices (2)</span>
+                  </div>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted shrink-0">Yesterday</span>
+                </div>
+                <div class="flex items-center justify-between gap-sm">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted truncate">Synced locally • Zero cloud</span>
+                </div>
+              </div>
+            </a>
+          </li>
+
+        </ul>
+      </section>
+    </main>
+
+    <!-- 4. Floating Action Button (bottom right, above bottom nav) -->
+    <div class="fixed bottom-16 right-4 z-30 pointer-events-none">
+      <!-- COMPONENT: button-icon-fab -->
+      <button data-component-id="button-icon-fab" data-component-type="button" data-component-variant="icon" type="button" aria-label="Compose new encrypted message" class="pointer-events-auto inline-flex items-center justify-center w-14 h-14 rounded-full bg-primary text-on-primary transition-transform duration-state-change ease-state-change hover:opacity-95 active:scale-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+        <span class="material-symbols-outlined" style="font-size: 24px;" aria-hidden="true">edit_square</span>
+      </button>
+    </div>
+
+    <!-- 5. Subtle Bottom Navigation Bar (3 minimal tabs: Chats, Calls, Vault) -->
+    <nav aria-label="Primary navigation" class="fixed bottom-0 left-0 right-0 z-20 bg-surface border-t border-outline">
+      <!-- COMPONENT: tabs-with-icon -->
+      <div data-component-id="tabs-with-icon" data-component-type="tabs" data-component-variant="with-icon">
+        <div role="tablist" aria-label="Primary sections" class="grid grid-cols-3 h-14">
+          <button role="tab" id="tab-chats" aria-selected="true" aria-controls="panel-chats" tabindex="0" class="flex flex-col items-center justify-center gap-0.5 text-primary transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined" style="font-size: 20px; font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">chat_bubble</span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">Chats</span>
+          </button>
+          <button role="tab" id="tab-calls" aria-selected="false" aria-controls="panel-calls" tabindex="-1" class="flex flex-col items-center justify-center gap-0.5 text-on-surface-muted hover:text-on-surface transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">call</span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">Calls</span>
+          </button>
+          <button role="tab" id="tab-vault" aria-selected="false" aria-controls="panel-vault" tabindex="-1" class="flex flex-col items-center justify-center gap-0.5 text-on-surface-muted hover:text-on-surface transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">shield_lock</span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">Vault</span>
+          </button>
+        </div>
+      </div>
+    </nav>
+
+  </div>
+
+  <script>
+    (function () {
+      var input = document.getElementById('chat-search-input');
+      var rows = document.querySelectorAll('#chat-list .chat-row');
+      if (!input || !rows.length) return;
+      input.addEventListener('input', function () {
+        var q = input.value.trim().toLowerCase();
+        rows.forEach(function (row) {
+          var hay = (row.getAttribute('data-search') || '') + ' ' + row.textContent.toLowerCase();
+          row.hidden = q.length > 0 && hay.indexOf(q) === -1;
+        });
+      });
+    })();
+  </script>
+
+
+</body></html>

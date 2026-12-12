@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@sqlite.org/sqlite-wasm": "3.55.0-build1",
     "libsodium-wrappers-sumo": "^0.8.4",
     "svelte": "^5.0.0"
   },

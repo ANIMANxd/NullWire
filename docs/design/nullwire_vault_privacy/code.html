@@ -1,0 +1,324 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NullWire — Vault &amp; Privacy</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#22C55E',
+        'on-primary': '#090A0C',
+        'primary-container': '#0F291A',
+        'on-primary-container': '#6BFF8F',
+        'warning': '#F59E0B',
+        'on-warning': '#090A0C',
+        'warning-container': '#2A1B05',
+        'on-warning-container': '#FFB95F',
+        'danger': '#EF4444',
+        'on-danger': '#090A0C',
+        'surface': '#090A0C',
+        'surface-video': '#0D1014',
+        'surface-sidebar': '#0F1115',
+        'surface-elevated': '#121418',
+        'surface-card': '#191C22',
+        'surface-active-row': '#191D24',
+        'surface-segment-active': '#1F242D',
+        'qr-frame': '#FFFFFF',
+        'on-qr-frame': '#090A0C',
+        'bubble-incoming': '#161920',
+        'bubble-outgoing': '#142B22',
+        'on-surface': '#F4F5F7',
+        'on-surface-muted': '#8E95A2',
+        'outline': '#242830',
+        'outline-desktop': '#22262E',
+        'outline-subtle': '#1A1D24',
+        'outline-outgoing': '#1E4635',
+        'outline-pip': '#2D333D',
+        'member-sky': '#38BDF8',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <div class="min-h-[884px] w-full bg-surface text-on-surface flex flex-col" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+    <!-- 1. Header -->
+    <header class="sticky top-0 z-20 h-14 bg-surface border-b border-outline px-lg flex items-center gap-sm">
+      <a href="../nullwire-chats/NullWireChats.html" aria-label="Back to encrypted chats" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-surface-elevated border border-outline text-on-surface hover:bg-surface-card transition-colors duration-state-change ease-state-change shrink-0">
+        <span class="material-symbols-outlined" style="font-size: 20px;" aria-hidden="true">chevron_left</span>
+      </a>
+      <h1 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-on-surface leading-tight">Vault &amp; Privacy</h1>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-1 flex flex-col px-lg py-lg gap-lg">
+
+      <!-- 2. Card 1 — Linked Devices (Multi-Device) -->
+      <section aria-labelledby="heading-devices" class="rounded-lg bg-surface-elevated border border-outline overflow-hidden">
+        <div class="px-lg pt-lg pb-md border-b border-outline-subtle">
+          <h2 id="heading-devices" data-design-text-token="title-md" class="font-title text-title-md text-on-surface">Linked Devices (Multi-Device)</h2>
+        </div>
+
+        <ul class="divide-y divide-outline-subtle">
+          <!-- Row 1: This iPhone (PWA) -->
+          <li class="px-lg py-md min-h-[56px] flex items-center justify-between gap-sm">
+            <div class="flex items-center gap-md min-w-0">
+              <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 20px;" aria-hidden="true">smartphone</span>
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface truncate">This iPhone (PWA)</span>
+            </div>
+            <span data-design-text-token="mono-sm" class="inline-flex items-center px-sm py-xs rounded-full bg-primary-container border border-outline-outgoing font-mono text-mono-sm text-primary shrink-0">
+              Active
+            </span>
+          </li>
+
+          <!-- Row 2: ThinkPad Linux (Tauri) -->
+          <li class="px-lg py-md min-h-[56px] flex items-center justify-between gap-sm">
+            <div class="flex items-center gap-md min-w-0">
+              <span class="material-symbols-outlined text-on-surface-muted shrink-0" style="font-size: 20px;" aria-hidden="true">laptop_mac</span>
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface truncate">ThinkPad Linux (Tauri)</span>
+            </div>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums shrink-0">Synced 4m ago</span>
+          </li>
+        </ul>
+
+        <!-- Action Row -->
+        <div class="border-t border-outline-subtle px-lg py-md">
+          <a href="../nullwire-add-friend/NullWireAddFriend.html" class="inline-flex items-center min-h-[36px] font-label text-label-md text-primary hover:opacity-85 transition-opacity duration-state-change ease-state-change">
+            <span data-design-text-token="label-md">+ Link New Laptop via QR (P2P Transfer)</span>
+          </a>
+        </div>
+      </section>
+
+      <!-- 3. Card 2 — Optional Encrypted Backup (Zero-Knowledge) -->
+      <section aria-labelledby="heading-backup" class="rounded-lg bg-surface-elevated border border-outline p-lg flex flex-col gap-md">
+        <div class="flex flex-col gap-xs">
+          <h2 id="heading-backup" data-design-text-token="title-md" class="font-title text-title-md text-on-surface">Optional Encrypted Backup (Zero-Knowledge)</h2>
+          <p data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted text-pretty">
+            Encrypted with XChaCha20 on your device before leaving. Your server stores nothing.
+          </p>
+        </div>
+
+        <!-- Segmented radio selector showing 3 choices -->
+        <div role="radiogroup" aria-label="Encrypted backup destination" class="flex flex-col gap-sm">
+          <!-- Choice 1: Off (Local Only) -->
+          <button type="button" role="radio" aria-checked="false" class="backup-radio w-full text-left rounded-md bg-surface border border-outline px-md py-md flex items-center justify-between gap-sm hover:border-on-surface-muted transition-colors duration-state-change ease-state-change">
+            <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">Off (Local Only)</span>
+            <span class="radio-dot w-4 h-4 rounded-full border border-outline shrink-0"></span>
+          </button>
+
+          <!-- Choice 2: Google Drive (App Data) — Selected -->
+          <button type="button" role="radio" aria-checked="true" class="backup-radio w-full text-left rounded-md bg-surface-card border border-primary px-md py-md flex items-center justify-between gap-sm transition-colors duration-state-change ease-state-change">
+            <div class="flex flex-col gap-xs min-w-0">
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">Google Drive (App Data)</span>
+              <div class="flex items-center gap-xs">
+                <span class="w-1.5 h-1.5 rounded-full bg-primary shrink-0"></span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">Last delta: 12 KB • Wi-Fi only</span>
+              </div>
+            </div>
+            <span class="radio-dot w-4 h-4 rounded-full border-4 border-primary bg-surface shrink-0"></span>
+          </button>
+
+          <!-- Choice 3: Local .vault File -->
+          <button type="button" role="radio" aria-checked="false" class="backup-radio w-full text-left rounded-md bg-surface border border-outline px-md py-md flex items-center justify-between gap-sm hover:border-on-surface-muted transition-colors duration-state-change ease-state-change">
+            <div class="flex flex-col gap-xs min-w-0">
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">Local .vault File</span>
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted">Save to iCloud Drive or USB</span>
+            </div>
+            <span class="radio-dot w-4 h-4 rounded-full border border-outline shrink-0"></span>
+          </button>
+        </div>
+
+        <!-- Toggle switches -->
+        <div class="divide-y divide-outline-subtle border-t border-outline-subtle pt-xs">
+          <!-- Wi-Fi Only Sync (ON) -->
+          <div class="py-md flex items-center justify-between gap-md min-h-[48px]">
+            <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">Wi-Fi Only Sync</span>
+            <button type="button" role="switch" aria-checked="true" aria-label="Wi-Fi Only Sync" class="vault-switch relative inline-flex items-center w-11 h-6 rounded-full bg-primary transition-colors duration-state-change ease-state-change shrink-0 p-0.5">
+              <span class="switch-thumb inline-block w-5 h-5 rounded-full bg-on-primary transform translate-x-5 transition-transform duration-state-change ease-state-change"></span>
+            </button>
+          </div>
+
+          <!-- Include Media (Images/Voice) (OFF — Texts Only) -->
+          <div class="py-md flex items-center justify-between gap-md min-h-[48px]">
+            <div class="flex flex-col gap-xs min-w-0">
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">Include Media (Images/Voice)</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted">OFF — Texts Only</span>
+            </div>
+            <button type="button" role="switch" aria-checked="false" aria-label="Include Media (Images/Voice)" class="vault-switch relative inline-flex items-center w-11 h-6 rounded-full bg-surface border border-outline transition-colors duration-state-change ease-state-change shrink-0 p-0.5">
+              <span class="switch-thumb inline-block w-5 h-5 rounded-full bg-on-surface-muted transform translate-x-0 transition-transform duration-state-change ease-state-change"></span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Compact button: View 24-Word Recovery Key -->
+        <button type="button" class="w-full min-h-[44px] rounded-full bg-surface-card border border-outline text-on-surface hover:border-on-surface-muted font-label text-label-md inline-flex items-center justify-center gap-xs transition-colors duration-state-change ease-state-change active:scale-95">
+          <span class="material-symbols-outlined text-primary shrink-0" style="font-size: 16px;" aria-hidden="true">key</span>
+          <span data-design-text-token="label-md">View 24-Word Recovery Key</span>
+        </button>
+      </section>
+
+      <!-- 4. Card 3 — Notifications & Network -->
+      <section aria-labelledby="heading-network" class="rounded-lg bg-surface-elevated border border-outline divide-y divide-outline-subtle">
+        <div class="px-lg pt-lg pb-md">
+          <h2 id="heading-network" data-design-text-token="title-md" class="font-title text-title-md text-on-surface">Notifications &amp; Network</h2>
+        </div>
+
+        <!-- Row 1: Free Web Push Alerts (ON) -->
+        <div class="px-lg py-md flex items-center justify-between gap-md min-h-[56px]">
+          <div class="flex flex-col gap-xs min-w-0">
+            <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">Free Web Push Alerts</span>
+            <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface-muted text-pretty">
+              Generic wake alert only—zero sender or message metadata
+            </span>
+          </div>
+          <button type="button" role="switch" aria-checked="true" aria-label="Free Web Push Alerts" class="vault-switch relative inline-flex items-center w-11 h-6 rounded-full bg-primary transition-colors duration-state-change ease-state-change shrink-0 p-0.5">
+            <span class="switch-thumb inline-block w-5 h-5 rounded-full bg-on-primary transform translate-x-5 transition-transform duration-state-change ease-state-change"></span>
+          </button>
+        </div>
+
+        <!-- Row 2: Relay Server -->
+        <div class="px-lg py-md flex items-center justify-between gap-sm min-h-[56px]">
+          <div class="flex flex-col gap-xs min-w-0">
+            <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">Relay Server</span>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted truncate">wss://relay.friends.app</span>
+          </div>
+          <div class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-surface border border-outline shrink-0">
+            <span class="w-1.5 h-1.5 rounded-full bg-primary shrink-0"></span>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-primary">Connected</span>
+          </div>
+        </div>
+
+        <!-- Row 3: Local Storage Used -->
+        <div class="px-lg py-md flex flex-col gap-sm">
+          <div class="flex items-center justify-between gap-sm">
+            <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">Local Storage Used</span>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-surface-muted tabular-nums">42 MB encrypted in OPFS</span>
+          </div>
+
+          <!-- Clean mini progress bar -->
+          <div class="w-full h-1.5 rounded-full bg-surface border border-outline-subtle overflow-hidden" role="progressbar" aria-valuenow="28" aria-valuemin="0" aria-valuemax="100" aria-label="Local OPFS encrypted storage">
+            <div class="h-full bg-primary rounded-full" style="width: 28%;"></div>
+          </div>
+
+          <div class="pt-xs">
+            <button id="btn-clear-cache" type="button" class="w-full min-h-[40px] rounded-full bg-surface border border-outline text-on-surface hover:bg-surface-card font-label text-label-md transition-colors duration-state-change ease-state-change active:scale-95">
+              <span data-design-text-token="label-md">Clear Media Cache</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+  </div>
+
+  <script>
+    (function () {
+      // Toggle switches
+      document.querySelectorAll('.vault-switch').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var on = btn.getAttribute('aria-checked') === 'true';
+          var next = !on;
+          btn.setAttribute('aria-checked', String(next));
+          var thumb = btn.querySelector('.switch-thumb');
+          if (next) {
+            btn.className = 'vault-switch relative inline-flex items-center w-11 h-6 rounded-full bg-primary transition-colors duration-state-change ease-state-change shrink-0 p-0.5';
+            if (thumb) thumb.className = 'switch-thumb inline-block w-5 h-5 rounded-full bg-on-primary transform translate-x-5 transition-transform duration-state-change ease-state-change';
+          } else {
+            btn.className = 'vault-switch relative inline-flex items-center w-11 h-6 rounded-full bg-surface border border-outline transition-colors duration-state-change ease-state-change shrink-0 p-0.5';
+            if (thumb) thumb.className = 'switch-thumb inline-block w-5 h-5 rounded-full bg-on-surface-muted transform translate-x-0 transition-transform duration-state-change ease-state-change';
+          }
+        });
+      });
+
+      // Segmented backup radio
+      var radios = document.querySelectorAll('.backup-radio');
+      radios.forEach(function (radio) {
+        radio.addEventListener('click', function () {
+          radios.forEach(function (r) {
+            r.setAttribute('aria-checked', 'false');
+            r.className = 'backup-radio w-full text-left rounded-md bg-surface border border-outline px-md py-md flex items-start justify-between gap-sm hover:border-on-surface-muted transition-colors duration-state-change ease-state-change';
+            var dot = r.querySelector('.radio-dot');
+            if (dot) dot.className = 'radio-dot w-4 h-4 rounded-full border border-outline shrink-0 mt-xs';
+          });
+          radio.setAttribute('aria-checked', 'true');
+          radio.className = 'backup-radio w-full text-left rounded-md bg-surface-card border border-primary px-md py-md flex items-start justify-between gap-sm transition-colors duration-state-change ease-state-change';
+          var activeDot = radio.querySelector('.radio-dot');
+          if (activeDot) activeDot.className = 'radio-dot w-4 h-4 rounded-full border-4 border-primary bg-surface shrink-0 mt-xs';
+        });
+      });
+    })();
+  </script>
+
+
+</body></html>
