@@ -24,7 +24,10 @@
  *   ‖ thumbnailLen u32 ‖ thumbnail bytes (0 = none)
  *   [v2 routing, Prompt 09] flags u8 (bit0 groupId, bit1 senderUserId,
  *     bit2 peerUserId) ‖ present 16-byte ids in that order ‖ mid(16, 0 = none)
- * Decoders accept v1 (no routing trailer) and v2.
+ *   [v3 additions] flags bit3 senderDisplayName (u16 len ‖ utf8, ≤40 chars),
+ *     bit4 replyToId (16 bytes) — both inside the ratchet-encrypted header,
+ *     so display names / reply links never touch the wire protocol.
+ * Decoders accept v1 (no routing trailer), v2, and v3.
  */
 
 import { assertLength, bytesToHex, concatBytes, hexToBytes, utf8Encode } from '../crypto/bytes';
@@ -34,8 +37,9 @@ export type MediaKindName = 'image' | 'voice' | 'file';
 const KIND_TO_BYTE: Record<MediaKindName, number> = { image: 1, voice: 2, file: 3 };
 const BYTE_TO_KIND: Record<number, MediaKindName> = { 1: 'image', 2: 'voice', 3: 'file' };
 const MAGIC = utf8Encode('NWMD');
-export const MEDIA_HEADER_VERSION = 2;
+export const MEDIA_HEADER_VERSION = 3;
 const MEDIA_HEADER_VERSION_1 = 1;
+export const MEDIA_HEADER_VERSION_2 = 2;
 export const MAX_PEAKS = 2048;
 
 export interface MediaHeaderMeta {
@@ -52,6 +56,10 @@ export interface MediaHeaderMeta {
   senderUserIdHex?: string;
   peerUserIdHex?: string;
   midHex?: string;
+  /** Sender's self-chosen display name (v3, encrypted header only). */
+  senderDisplayName?: string;
+  /** Message this media replies to, hex id (v3, encrypted header only). */
+  replyToIdHex?: string;
 }
 
 function routingIdBytes(value: string | undefined, field: string): Uint8Array | null {
@@ -164,15 +172,25 @@ export function encodeMediaHeader(header: MediaHeader): Uint8Array {
   const senderUserId = routingIdBytes(header.senderUserIdHex, 'senderUserId');
   const peerUserId = routingIdBytes(header.peerUserIdHex, 'peerUserId');
   const mid = routingIdBytes(header.midHex, 'mid');
+  const replyTo = routingIdBytes(header.replyToIdHex, 'replyToId');
+  const displayName = (header.senderDisplayName ?? '').trim().slice(0, 40);
+  const displayNameBytes = displayName.length > 0 ? utf8Encode(displayName) : null;
   let flags = 0;
   if (groupId !== null) flags |= 0x01;
   if (senderUserId !== null) flags |= 0x02;
   if (peerUserId !== null) flags |= 0x04;
+  if (displayNameBytes !== null) flags |= 0x08;
+  if (replyTo !== null) flags |= 0x10;
   w.u8(flags);
   if (groupId !== null) w.bytes(groupId);
   if (senderUserId !== null) w.bytes(senderUserId);
   if (peerUserId !== null) w.bytes(peerUserId);
   w.bytes(mid ?? new Uint8Array(16));
+  if (displayNameBytes !== null) {
+    w.u16(displayNameBytes.length);
+    w.bytes(displayNameBytes);
+  }
+  if (replyTo !== null) w.bytes(replyTo);
   return w.done();
 }
 
@@ -183,7 +201,7 @@ export function decodeMediaHeader(bytes: Uint8Array): MediaHeader {
     throw new Error('media header: bad magic');
   }
   const version = r.u8();
-  if (version !== MEDIA_HEADER_VERSION_1 && version !== MEDIA_HEADER_VERSION) {
+  if (version !== MEDIA_HEADER_VERSION_1 && version !== MEDIA_HEADER_VERSION_2 && version !== MEDIA_HEADER_VERSION) {
     throw new Error('media header: unsupported version');
   }
   const kindByte = r.u8();
@@ -208,15 +226,27 @@ export function decodeMediaHeader(bytes: Uint8Array): MediaHeader {
   const peaks = Array.from(r.take(peaksCount), (b) => b / 255);
   const thumbLen = r.u32();
   const thumbnail = thumbLen > 0 ? r.take(thumbLen) : null;
-  const routing: Pick<MediaHeaderMeta, 'groupIdHex' | 'senderUserIdHex' | 'peerUserIdHex' | 'midHex'> = {};
-  if (version === MEDIA_HEADER_VERSION) {
+  const routing: Pick<MediaHeaderMeta, 'groupIdHex' | 'senderUserIdHex' | 'peerUserIdHex' | 'midHex' | 'senderDisplayName' | 'replyToIdHex'> = {};
+  if (version === MEDIA_HEADER_VERSION_2 || version === MEDIA_HEADER_VERSION) {
     const flags = r.u8();
-    if ((flags & ~0x07) !== 0) throw new Error('media header: invalid routing flags');
+    const allowed = version === MEDIA_HEADER_VERSION ? 0x1f : 0x07;
+    if ((flags & ~allowed) !== 0) throw new Error('media header: invalid routing flags');
     if ((flags & 0x01) !== 0) routing.groupIdHex = bytesToHex(r.take(16));
     if ((flags & 0x02) !== 0) routing.senderUserIdHex = bytesToHex(r.take(16));
     if ((flags & 0x04) !== 0) routing.peerUserIdHex = bytesToHex(r.take(16));
     const mid = r.take(16);
     if (!mid.every((b) => b === 0)) routing.midHex = bytesToHex(mid);
+    if (version === MEDIA_HEADER_VERSION) {
+      if ((flags & 0x08) !== 0) {
+        const nameLen = r.u16();
+        if (nameLen > 512) throw new Error('media header: sender display name too long');
+        const name = new TextDecoder('utf-8', { fatal: true }).decode(r.take(nameLen)).trim().slice(0, 40);
+        if (name.length > 0) routing.senderDisplayName = name;
+      }
+      if ((flags & 0x10) !== 0) {
+        routing.replyToIdHex = bytesToHex(r.take(16));
+      }
+    }
   }
   r.finish();
   return { kind, filename, contentType, width, height, durationMs, peaks, ...routing, fileId, key, contentHash, totalSize, chunkCount, thumbnail };

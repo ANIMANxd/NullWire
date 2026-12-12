@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
 
   import type { ChatStore, UiMessage } from '../state/chatStore.svelte';
-  import { formatDurationMs } from './format';
+  import { formatBubbleTime, formatDurationMs, normalizedBarHeights } from './format';
   import Icon from './icons/Icon.svelte';
 
   interface Props {
@@ -23,20 +23,19 @@
 
   const durationMs = $derived(msg.durationMs ?? 0);
   const progress = $derived(durationMs > 0 ? Math.min(1, currentMs / durationMs) : 0);
-  const bars = $derived.by(() => {
-    const peaks = msg.peaks ?? [];
-    if (peaks.length === 0) {
-      return Array.from({ length: BAR_COUNT }, (_, i) => 0.25 + 0.2 * Math.abs(Math.sin(i * 1.7)));
+  // Peak-normalized heights (18–100% of the clip max) so quiet notes render clearly.
+  const barHeights = $derived(normalizedBarHeights(msg.peaks ?? [], BAR_COUNT));
+  const statusIcon = $derived.by(() => {
+    switch (msg.status) {
+      case 'queued':
+        return { name: 'clock' as const, cls: 'text-warning', label: 'Queued on this device' };
+      case 'delivered':
+        return { name: 'check-double' as const, cls: 'text-primary', label: 'Delivered' };
+      case 'failed':
+        return { name: 'alert' as const, cls: 'text-danger', label: 'Failed to send' };
+      default:
+        return { name: 'check' as const, cls: 'text-on-surface-muted', label: 'Sent to relay' };
     }
-    return Array.from({ length: BAR_COUNT }, (_, i) => {
-      const start = Math.floor((i * peaks.length) / BAR_COUNT);
-      const end = Math.max(start + 1, Math.floor(((i + 1) * peaks.length) / BAR_COUNT));
-      let max = 0;
-      for (let j = start; j < Math.min(end, peaks.length); j++) {
-        max = Math.max(max, peaks[j] ?? 0);
-      }
-      return max;
-    });
   });
 
   $effect(() => {
@@ -129,11 +128,11 @@
       onkeydown={onKeydown}
       class="flex h-7 flex-1 cursor-pointer items-center gap-[2px] rounded-sm focus-visible:outline-2 focus-visible:outline-primary"
     >
-      {#each bars as peak, i (i)}
+      {#each barHeights as heightPct, i (i)}
         {@const played = (i + 0.5) / BAR_COUNT <= progress}
         <span
           class="w-1 shrink-0 rounded-full {played ? 'bg-primary' : 'bg-outline'}"
-          style="height: {Math.max(10, Math.round(peak * 100))}%"
+          style="height: {heightPct}%"
         ></span>
       {/each}
     </div>
@@ -149,11 +148,18 @@
       </button>
     </div>
   </div>
-  <div class="flex items-center justify-between">
+  <div class="flex items-center justify-between gap-sm">
     <span class="rounded-sm border border-outline bg-surface-elevated px-xs font-mono text-mono-sm text-on-surface-muted">
       {(msg.contentType ?? '').includes('opus') || (msg.contentType ?? '').includes('webm') ? 'Opus' : 'Audio'}
     </span>
-    <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">{formatDurationMs(durationMs)}</span>
+    <!-- Bottom-right = actual sent time (+ delivery ticks), never the duration. -->
+    <span class="flex items-center gap-xs">
+      <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">{formatBubbleTime(msg.createdAt)}</span>
+      {#if msg.mine}
+        <Icon name={statusIcon.name} size={15} class="{statusIcon.cls} shrink-0" />
+        <span class="sr-only">{statusIcon.label}</span>
+      {/if}
+    </span>
   </div>
   {#if audioUrl !== null}
     <audio

@@ -35,6 +35,75 @@ export function formatBubbleTime(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+/** Alias kept for call-site readability (`HH:MM` sent time). */
+export const formatTime = formatBubbleTime;
+
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+/** True when both timestamps fall on the same local calendar day. */
+export function isSameCalendarDay(a: number, b: number): boolean {
+  const da = new Date(a);
+  const db = new Date(b);
+  return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+}
+
+/** Chat date-divider label: `Today`, `Yesterday`, otherwise `12 Dec` (year appended for other years). */
+export function formatMessageDayDivider(ts: number, now: number = Date.now()): string {
+  const d = new Date(ts);
+  const n = new Date(now);
+  if (isSameCalendarDay(ts, now)) return 'Today';
+  const yesterday = new Date(n);
+  yesterday.setDate(n.getDate() - 1);
+  if (isSameCalendarDay(ts, yesterday.getTime())) return 'Yesterday';
+  const label = `${d.getDate()} ${MONTH_SHORT[d.getMonth()]}`;
+  return d.getFullYear() === n.getFullYear() ? label : `${label} ${d.getFullYear()}`;
+}
+
+/**
+ * Peak-normalize voice amplitudes for rendering: bucket `peaks` into
+ * `barCount` bars, scale each bar's max to the clip max, and map the
+ * result to a height percent in [18, 100] so quiet clips stay legible.
+ * An all-silent/empty clip renders at the 18% floor with a gentle sine
+ * variation instead of a flat line.
+ */
+export function normalizedBarHeights(peaks: readonly number[], barCount: number): number[] {
+  const count = Math.max(1, Math.trunc(barCount));
+  if (peaks.length === 0) {
+    return Array.from({ length: count }, (_, i) => Math.round(32 + 14 * Math.abs(Math.sin(i * 1.7))));
+  }
+  const buckets: number[] = [];
+  let max = 0;
+  for (let i = 0; i < count; i++) {
+    const start = Math.floor((i * peaks.length) / count);
+    const end = Math.max(start + 1, Math.floor(((i + 1) * peaks.length) / count));
+    let bucketMax = 0;
+    for (let j = start; j < Math.min(end, peaks.length); j++) {
+      const v = peaks[j] ?? 0;
+      if (Number.isFinite(v) && v > bucketMax) bucketMax = v;
+    }
+    buckets.push(bucketMax);
+    if (bucketMax > max) max = bucketMax;
+  }
+  if (max <= 0) return buckets.map(() => 18);
+  return buckets.map((v) => Math.round(18 + 82 * (v / max)));
+}
+
+/** Compact one-line preview of a message for reply quotes / bars. */
+export function messagePreviewText(msg: { kind: string; text?: string; filename?: string }): string {
+  switch (msg.kind) {
+    case 'image':
+      return 'Photo';
+    case 'voice':
+      return 'Voice note';
+    case 'file':
+      return msg.filename ?? 'File';
+    default: {
+      const text = (msg.text ?? '').trim().replace(/\s+/g, ' ');
+      return text.length > 120 ? `${text.slice(0, 120)}…` : text;
+    }
+  }
+}
+
 /** Group a 60-digit safety number into 12 groups of 5. */
 export function formatSafetyDigits(digits: string): string[] {
   const groups: string[] = [];

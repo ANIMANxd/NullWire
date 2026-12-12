@@ -38,7 +38,16 @@
   let finishing: 'send' | 'cancel' | null = null;
   let analyser: AnalyserNode | null = null;
 
-  const visiblePeaks = $derived(peaks.slice(-42));
+  // Last 28 live bars, peak-normalized against the whole clip's max (18–100%).
+  const visiblePeaks = $derived(peaks.slice(-28));
+  const visibleHeights = $derived.by(() => {
+    const window = peaks.slice(-28);
+    if (window.length === 0) return [] as number[];
+    let max = 0;
+    for (const p of peaks) if (p > max) max = p;
+    if (max <= 0) return window.map(() => 18);
+    return window.map((p) => Math.round(18 + 82 * (p / max)));
+  });
 
   function pickMimeType(): string {
     if (typeof MediaRecorder === 'undefined') return '';
@@ -197,10 +206,10 @@
       <span class="h-2.5 w-2.5 shrink-0 rounded-full bg-danger {recording ? 'relay-dot' : ''}" aria-hidden="true"></span>
       <span class="shrink-0 font-mono text-mono-md text-on-surface tabular-nums">{formatDurationMs(elapsedMs)}</span>
       <div class="flex h-8 flex-1 items-center gap-[2px] overflow-hidden" aria-hidden="true">
-        {#each visiblePeaks as peak, i (i)}
+        {#each visibleHeights as heightPct, i (i)}
           <span
             class="w-1 shrink-0 rounded-full bg-primary"
-            style="height: {Math.max(8, Math.round(peak * 100))}%"
+            style="height: {heightPct}%"
           ></span>
         {/each}
         {#if visiblePeaks.length === 0}

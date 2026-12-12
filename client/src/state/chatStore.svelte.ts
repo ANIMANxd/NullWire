@@ -93,6 +93,8 @@ export interface UiMessage {
   peaks?: number[];
   filename?: string;
   sizeBytes?: number;
+  /** Quoted message id (inside the encrypted payload), when this is a reply. */
+  replyToId?: string;
   transferId?: string;
   transferState?: TransferState | string;
   /** ObjectURL for the just-picked local file, revoked once stored media loads. */
@@ -164,6 +166,7 @@ function toUiMessage(record: MessageRecord, own: OwnMessageContext): UiMessage {
     peaks,
     filename: str(p['filename']),
     sizeBytes: num(p['sizeBytes']),
+    replyToId: str(p['replyToId']),
     transferId: str(p['transferId']),
     transferState: str(p['state']),
   };
@@ -1251,7 +1254,7 @@ export class ChatStore {
   }
 
   /** Optimistic send: local row renders synchronously, then persists+sends. */
-  async sendText(text: string): Promise<void> {
+  async sendText(text: string, opts?: { replyToId?: string }): Promise<void> {
     const peerHex = this.activeConversationId;
     if (peerHex === null || this.messaging === null) return;
     const trimmed = text.trim();
@@ -1268,6 +1271,7 @@ export class ChatStore {
       senderDeviceIdHex: this.own?.deviceIdHex ?? '',
       ...(this.ownUserIdHex !== null ? { senderUserIdHex: this.ownUserIdHex } : {}),
       ...(isGroup ? { groupIdHex: peerHex } : {}),
+      ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
       mine: true,
       text: trimmed,
       kind: 'text',
@@ -1286,6 +1290,7 @@ export class ChatStore {
           idHex,
           createdAt,
           title: active?.title,
+          ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
         });
         this.messages = this.messages.map((m) => (m.id === idHex ? { ...m, status: result.status } : m));
         await this.refreshConversations();
@@ -1298,6 +1303,7 @@ export class ChatStore {
         idHex,
         createdAt,
         title: this.activeConversation?.title,
+        ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
       });
       this.messages = this.messages.map((m) => (m.id === idHex ? { ...m, status: result.status } : m));
     } catch {
@@ -1350,7 +1356,7 @@ export class ChatStore {
   }
 
   /** Compress a picked image in the media worker, then send on the small lane (or large lane if still >1.8 MB). */
-  async sendImage(file: File): Promise<void> {
+  async sendImage(file: File, opts?: { replyToId?: string }): Promise<void> {
     const peerHex = this.activeConversationId;
     if (peerHex === null || this.messaging === null || this.vault === null) return;
     const localPreviewUrl = URL.createObjectURL(file);
@@ -1359,6 +1365,7 @@ export class ChatStore {
       filename: file.name,
       localPreviewUrl,
       contentType: file.type || undefined,
+      ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
     });
     const createdAt = this.messages.find((m) => m.id === idHex)?.createdAt ?? this.nextCreatedAt();
     const title = this.activeConversation?.title;
@@ -1389,6 +1396,7 @@ export class ChatStore {
         await this.sendLargeFileInternal({
           peerHex, data: processed.data, filename, contentType: processed.contentType,
           idHex, createdAt, title,
+          ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
         });
         return;
       }
@@ -1411,6 +1419,7 @@ export class ChatStore {
             createdAt,
             title,
             meta: imageMeta,
+            ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
           })
         : await this.messaging.sendMedia({
             peerDeviceIdHex: peerHex,
@@ -1421,6 +1430,7 @@ export class ChatStore {
             createdAt,
             title,
             meta: imageMeta,
+            ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
           });
       this.updateLocalMessage(idHex, {
         status: result.status,
@@ -1442,7 +1452,7 @@ export class ChatStore {
   }
 
   /** Send a recorded voice note on the small lane. */
-  async sendVoice(info: VoiceNoteInfo): Promise<void> {
+  async sendVoice(info: VoiceNoteInfo, opts?: { replyToId?: string }): Promise<void> {
     const peerHex = this.activeConversationId;
     if (peerHex === null || this.messaging === null) return;
     const idHex = this.appendOptimistic({
@@ -1450,6 +1460,7 @@ export class ChatStore {
       durationMs: info.durationMs,
       peaks: info.peaks,
       contentType: info.contentType,
+      ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
     });
     const createdAt = this.messages.find((m) => m.id === idHex)?.createdAt ?? this.nextCreatedAt();
     try {
@@ -1473,6 +1484,7 @@ export class ChatStore {
             createdAt,
             title: this.activeConversation?.title,
             meta: voiceMeta,
+            ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
           })
         : await this.messaging.sendMedia({
             peerDeviceIdHex: peerHex,
@@ -1482,6 +1494,7 @@ export class ChatStore {
             createdAt,
             title: this.activeConversation?.title,
             meta: voiceMeta,
+            ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
           });
       this.updateLocalMessage(idHex, {
         status: result.status,
@@ -1495,11 +1508,11 @@ export class ChatStore {
   }
 
   /** Send a picked file: small lane ≤1.8 MB, P2P lane above that. */
-  async sendFile(file: File): Promise<void> {
+  async sendFile(file: File, opts?: { replyToId?: string }): Promise<void> {
     const peerHex = this.activeConversationId;
     if (peerHex === null || this.messaging === null || this.vault === null) return;
     if (file.type.startsWith('image/')) {
-      await this.sendImage(file);
+      await this.sendImage(file, opts);
       return;
     }
     const idHex = this.appendOptimistic({
@@ -1508,6 +1521,7 @@ export class ChatStore {
       contentType: file.type || 'application/octet-stream',
       sizeBytes: file.size,
       transferId: undefined,
+      ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
     });
     const createdAt = this.messages.find((m) => m.id === idHex)?.createdAt ?? this.nextCreatedAt();
     const title = this.activeConversation?.title;
@@ -1524,6 +1538,7 @@ export class ChatStore {
         await this.sendLargeFileInternal({
           peerHex, data, filename: file.name, contentType: file.type || 'application/octet-stream',
           idHex, createdAt, title,
+          ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
         });
         return;
       }
@@ -1545,6 +1560,7 @@ export class ChatStore {
             createdAt,
             title,
             meta: fileMeta,
+            ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
           })
         : await this.messaging.sendMedia({
             peerDeviceIdHex: peerHex,
@@ -1554,6 +1570,7 @@ export class ChatStore {
             createdAt,
             title,
             meta: fileMeta,
+            ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
           });
       this.updateLocalMessage(idHex, { status: result.status, mediaHash: result.mediaHash });
     } catch {
@@ -1570,6 +1587,7 @@ export class ChatStore {
     idHex: string;
     createdAt: number;
     title?: string;
+    replyToId?: string;
   }): Promise<void> {
     const vault = this.vault as VaultClient;
     const stored = await vault.mediaPut(input.data);
@@ -1587,6 +1605,7 @@ export class ChatStore {
         sizeBytes: input.data.length,
         transferId: input.idHex,
         state: 'waiting',
+        ...(input.replyToId !== undefined ? { replyToId: input.replyToId } : {}),
       },
     });
     try {
@@ -1848,6 +1867,19 @@ export class ChatStore {
     const contact = await (this.messaging as MessagingService).addContactFromCard(card, displayNameOverride);
     await this.refreshConversations();
     return contact.peerUserId;
+  }
+
+  /** Rename the active direct contact locally (groups use signed member names). */
+  async renameActiveContact(displayName: string): Promise<void> {
+    const peerHex = this.activeConversationId;
+    if (peerHex === null || this.messaging === null) return;
+    if (this.activeConversation?.kind === 'group') {
+      throw new Error('messaging: group names come from signed group metadata');
+    }
+    const name = displayName.trim().replace(/\s+/g, ' ').slice(0, 40);
+    if (name.length === 0) throw new Error('choose a display name (1–40 characters)');
+    await this.messaging.renameContact(peerHex, name);
+    await this.refreshConversations();
   }
 
   async setActiveVerified(verified: boolean): Promise<void> {

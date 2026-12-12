@@ -159,6 +159,10 @@ function parseMediaMeta(raw: unknown): MediaHeaderMeta {
       return undefined;
     }
   };
+  const senderDisplayName =
+    typeof meta['senderDisplayName'] === 'string'
+      ? (meta['senderDisplayName'] as string).trim().slice(0, 40)
+      : '';
   return {
     kind,
     filename,
@@ -171,6 +175,8 @@ function parseMediaMeta(raw: unknown): MediaHeaderMeta {
     ...(routingHex('senderUserIdHex') !== undefined ? { senderUserIdHex: routingHex('senderUserIdHex') } : {}),
     ...(routingHex('peerUserIdHex') !== undefined ? { peerUserIdHex: routingHex('peerUserIdHex') } : {}),
     ...(routingHex('midHex') !== undefined ? { midHex: routingHex('midHex') } : {}),
+    ...(routingHex('replyToIdHex') !== undefined ? { replyToIdHex: routingHex('replyToIdHex') } : {}),
+    ...(senderDisplayName.length > 0 ? { senderDisplayName } : {}),
   };
 }
 

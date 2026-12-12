@@ -16,6 +16,8 @@
 
   let error = $state<string | null>(null);
   let removingUserId = $state<string | null>(null);
+  let editingName = $state(false);
+  let draftName = $state('');
   const active = $derived(store.activeConversation);
   const groupMeta = $derived(active?.kind === 'group' ? store.activeGroup : null);
   const isCreator = $derived(
@@ -72,6 +74,28 @@
     });
   }
 
+  function startRename(): void {
+    draftName = active?.title ?? '';
+    editingName = true;
+  }
+
+  function saveRename(): void {
+    const name = draftName.trim();
+    if (name.length === 0) {
+      error = 'Choose a display name (1–40 characters).';
+      return;
+    }
+    error = null;
+    void store
+      .renameActiveContact(name)
+      .then(() => {
+        editingName = false;
+      })
+      .catch(() => {
+        error = 'Could not rename this contact.';
+      });
+  }
+
   function toggleVerified(verified: boolean): void {
     error = null;
     void store.setActiveVerified(verified).catch(() => {
@@ -89,7 +113,7 @@
   }
 </script>
 
-<div class="flex flex-col gap-lg p-lg" style="padding-top: max(env(safe-area-inset-top), 16px)">
+<div class="flex min-h-0 flex-1 flex-col gap-lg overflow-y-auto p-lg" style="padding-top: max(env(safe-area-inset-top), 16px)">
   <div class="flex items-center justify-between gap-sm">
     <h2 class="font-title text-title-md text-on-surface">Conversation</h2>
     <button
@@ -218,13 +242,67 @@
         <div class="grid grid-cols-3 gap-xs">
           {#each sharedMedia as msg (msg.id)}
             <div class="aspect-square overflow-hidden rounded-sm border border-outline [&_img]:h-full [&_img]:w-full [&_img]:object-cover">
-              <MediaImage {store} {msg} />
+              <MediaImage {store} {msg} overlay={false} />
             </div>
           {/each}
         </div>
       {/if}
     </section>
   {:else}
+    <section aria-label="Contact name" class="flex flex-col gap-sm">
+      <h3 class="font-label text-label-sm tracking-wider text-on-surface-muted uppercase">Contact</h3>
+      <div class="flex flex-col gap-sm rounded-md border border-outline bg-surface-elevated p-md">
+        <span class="min-w-0 truncate font-title text-title-md text-on-surface">{active?.title ?? '—'}</span>
+        {#if editingName}
+          <div class="flex items-center gap-xs">
+            <input
+              type="text"
+              aria-label="New contact name"
+              maxlength="40"
+              autocomplete="off"
+              class="h-9 min-w-0 flex-1 rounded-md border border-outline bg-surface px-sm font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:border-on-surface-muted focus:outline-none"
+              placeholder="Contact name"
+              bind:value={draftName}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  saveRename();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  editingName = false;
+                }
+              }}
+            />
+            <button
+              type="button"
+              onclick={saveRename}
+              class="inline-flex h-9 shrink-0 items-center justify-center rounded-full bg-primary px-md font-label text-label-md text-on-primary active:scale-95"
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              aria-label="Cancel rename"
+              onclick={() => (editingName = false)}
+              class="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-card px-md font-label text-label-md text-on-surface active:scale-95"
+            >
+              Cancel
+            </button>
+          </div>
+          <span class="font-body text-body-sm text-on-surface-muted">Stored only on this device — never sent to the relay.</span>
+        {:else}
+          <button
+            type="button"
+            onclick={startRename}
+            class="inline-flex min-h-[40px] w-full items-center justify-center gap-xs rounded-full border border-outline bg-surface-card px-md font-label text-label-md text-on-surface transition-colors hover:bg-surface-active-row active:scale-95"
+          >
+            <Icon name="compose" size={15} />
+            <span>Rename contact</span>
+          </button>
+        {/if}
+      </div>
+    </section>
+
     <SafetyNumberPanel
       digits={store.activeSafetyDigits}
       verified={active?.verified ?? false}

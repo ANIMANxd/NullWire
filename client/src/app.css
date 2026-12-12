@@ -116,6 +116,8 @@
   body,
   #app {
     height: 100dvh;
+    width: 100%;
+    overflow: hidden;
     background-color: var(--color-surface);
     color: var(--color-on-surface);
     font-family: var(--font-body);
@@ -125,6 +127,31 @@
 
   .font-mono {
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Custom dark thin scrollbars: the bright OS scrollbar must never
+     break the AMOLED theme. Only inner panes scroll; the shell is locked. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #242830 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #242830;
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: #2d333d;
   }
 }
 

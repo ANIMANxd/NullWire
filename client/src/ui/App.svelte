@@ -20,9 +20,42 @@
   let showSettings = $state(false);
   let mobilePanel = $state<'none' | 'calls' | 'vault'>('none');
 
+  function focusLocalSearch(): void {
+    if (store.chatOpenMobile && typeof window !== 'undefined' && window.innerWidth < 768) {
+      store.backToList();
+    }
+    window.setTimeout(() => {
+      const input = document.getElementById('conversation-search') as HTMLInputElement | null;
+      input?.focus();
+      input?.select();
+    }, 30);
+  }
+
+  function onGlobalKeydown(event: KeyboardEvent): void {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      focusLocalSearch();
+      return;
+    }
+    if (event.key === 'Escape') {
+      if (showAddFriend) showAddFriend = false;
+      if (showCreateGroup) showCreateGroup = false;
+      if (showSettings) showSettings = false;
+      if (mobilePanel !== 'none') mobilePanel = 'none';
+    }
+  }
+
   onMount(() => {
     void store.boot();
-    return () => store.close();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', onGlobalKeydown);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', onGlobalKeydown);
+      }
+      store.close();
+    };
   });
 
   $effect(() => {
@@ -40,7 +73,7 @@
 </script>
 
 {#if store.phase === 'loading'}
-  <main class="flex h-full items-center justify-center bg-surface px-lg">
+  <main class="flex h-dvh w-full items-center justify-center overflow-hidden bg-surface px-lg">
     <section class="flex flex-col items-center gap-md text-center" aria-label="Loading">
       <Icon name="lock" size={28} class="text-primary" />
       <p class="font-headline text-headline-lg text-on-surface">NullWire</p>
@@ -50,7 +83,7 @@
     </section>
   </main>
 {:else if store.phase === 'error' && store.own === null}
-  <main class="flex h-full items-center justify-center bg-surface px-lg">
+  <main class="flex h-dvh w-full items-center justify-center overflow-hidden bg-surface px-lg">
     <section class="flex max-w-[28rem] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
       <Icon name="alert" size={24} class="text-danger" />
       <p class="font-body text-body-sm text-on-surface">
@@ -70,12 +103,12 @@
 {:else}
   <!-- Responsive shell: mobile single-pane, tablet 2-pane, desktop 3-column -->
   <div
-    class="flex h-full w-full flex-col bg-surface text-on-surface md:grid md:grid-cols-[300px_minmax(0,1fr)] {store.inspectorOpen
+    class="flex h-dvh w-full min-h-0 flex-col overflow-hidden bg-surface text-on-surface md:grid md:grid-cols-[300px_minmax(0,1fr)] {store.inspectorOpen
       ? 'xl:grid-cols-[300px_minmax(0,1fr)_300px]'
       : 'xl:grid-cols-[300px_minmax(0,1fr)]'}"
   >
     <aside
-      class="min-h-0 w-full flex-col bg-surface md:w-auto md:border-r md:border-outline-desktop md:bg-surface-sidebar {store.chatOpenMobile
+      class="h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-surface md:w-auto md:border-r md:border-outline-desktop md:bg-surface-sidebar {store.chatOpenMobile
         ? 'hidden md:flex'
         : 'flex'}"
       aria-label="Conversations"
@@ -97,7 +130,7 @@
       />
     </aside>
 
-    <main class="min-h-0 min-w-0 flex-col {store.chatOpenMobile ? 'flex' : 'hidden md:flex'}" aria-label="Active chat">
+    <main class="h-full min-h-0 min-w-0 flex-col overflow-hidden {store.chatOpenMobile ? 'flex' : 'hidden md:flex'}" aria-label="Active chat">
       {#if store.activeConversation !== null}
         <ChatView {store} />
       {:else}
@@ -124,7 +157,7 @@
 
     {#if store.inspectorOpen && store.activeConversation !== null}
       <aside
-        class="fixed inset-y-0 right-0 z-40 w-full max-w-[300px] overflow-y-auto border-l border-outline bg-surface-sidebar xl:static xl:inset-auto xl:z-auto xl:w-auto xl:max-w-none xl:border-outline-desktop"
+        class="fixed inset-y-0 right-0 z-40 flex h-full min-h-0 w-full max-w-[300px] flex-col overflow-hidden border-l border-outline bg-surface-sidebar xl:static xl:inset-auto xl:z-auto xl:h-full xl:w-auto xl:max-w-none xl:border-outline-desktop"
         aria-label="Conversation security inspector"
       >
         <ConversationInspector
@@ -199,7 +232,7 @@
     aria-label={mobilePanel === 'calls' ? 'Calls' : 'Vault'}
   >
     <div
-      class="flex w-full flex-col gap-lg rounded-t-xl border border-outline bg-surface p-lg"
+      class="flex max-h-[calc(100dvh-2rem)] w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg"
       style="padding-bottom: max(env(safe-area-inset-bottom), 16px)"
     >
       <header class="flex items-center justify-between gap-sm">

@@ -197,6 +197,7 @@ describe('E2EE online + offline messaging through the real Go relay', () => {
   it('Alice ↔ Bob: contact exchange, online delivery, offline mailbox flush, ACK', async () => {
     const alice = await makeSimClient('a1'.repeat(32), await mintInvite());
     const bob = await makeSimClient('b2'.repeat(32), await mintInvite());
+    let carolSim: SimClient | null = null;
     try {
       await connectAndSync(alice);
       await connectAndSync(bob);
@@ -247,6 +248,19 @@ describe('E2EE online + offline messaging through the real Go relay', () => {
       await pollUntil('bob sees reply delivered', async () => {
         const record = await bob.vault.getMessage(reply.idHex);
         return record?.status === 'delivered';
+      });
+
+      // 2a) Reply quote: Bob replies to Alice's first message; the encrypted
+      // inner payload carries replyToId with zero wire-protocol changes.
+      const quoted = await bob.messaging.sendText({
+        peerDeviceIdHex: alice.bundle.deviceIdHex,
+        text: 'replying to your first message',
+        replyToId: online.idHex,
+      });
+      await pollUntil('alice decrypts quoted reply with replyToId persisted', async () => {
+        const record = await alice.vault.getMessage(quoted.idHex);
+        const payload = record?.payload as { replyToId?: string } | undefined;
+        return payload?.replyToId === online.idHex;
       });
 
       // 2b) Small media lane (Prompt 06): image + voice note via relay.
@@ -341,11 +355,55 @@ describe('E2EE online + offline messaging through the real Go relay', () => {
       const bobTexts = await conversationTexts(bob.vault, alice.bundle.deviceIdHex);
       expect(bobTexts.filter((t) => t === 'while you were away')).toHaveLength(1);
       expect(bobTexts.filter((t) => t === 'hello bob, online')).toHaveLength(1);
+
+      // 5) First-contact display-name propagation: Carol never scans Alice's
+      // QR card, but the name inside Alice's encrypted envelope names the
+      // learned contact. A local rename is then never overwritten by the
+      // peer's claimed name.
+      carolSim = await makeSimClient('c3'.repeat(32), await mintInvite());
+      await connectAndSync(carolSim);
+      const carolCard = parseContactCard(encodeContactCard({
+        version: 1,
+        userId: carolSim.bundle.deviceIdHex,
+        deviceIdHex: carolSim.bundle.deviceIdHex,
+        ed25519PublicKeyHex: carolSim.bundle.ed25519PublicKeyHex,
+        x25519PublicKeyHex: carolSim.bundle.x25519PublicKeyHex,
+        displayName: 'Carol',
+      }));
+      await alice.messaging.addContactFromCard(carolCard);
+      const firstToCarol = await alice.messaging.sendText({
+        peerDeviceIdHex: carolSim.bundle.deviceIdHex,
+        text: 'hello from Alice, no QR needed',
+        senderDisplayName: 'Alice A',
+      });
+      await pollUntil('carol decrypts first-contact message', async () => {
+        const texts = await conversationTexts(carolSim!.vault, alice.bundle.deviceIdHex);
+        return texts.includes('hello from Alice, no QR needed');
+      });
+      await pollUntil('carol learns alice display name from envelope', async () => {
+        const contact = await carolSim!.vault.getContact(alice.bundle.deviceIdHex);
+        return contact?.displayName === 'Alice A';
+      });
+      void firstToCarol;
+      await carolSim.messaging.renameContact(alice.bundle.deviceIdHex, 'Bestie');
+      const secondToCarol = await alice.messaging.sendText({
+        peerDeviceIdHex: carolSim.bundle.deviceIdHex,
+        text: 'second note',
+        senderDisplayName: 'Alice A',
+      });
+      await pollUntil('carol decrypts second message after rename', async () => {
+        const record = await carolSim!.vault.getMessage(secondToCarol.idHex);
+        return record !== null;
+      });
+      const renamed = await carolSim.vault.getContact(alice.bundle.deviceIdHex);
+      expect(renamed?.displayName).toBe('Bestie');
     } finally {
       alice.transport.close();
       bob.transport.close();
+      carolSim?.transport.close();
       await alice.service.close();
       await bob.service.close();
+      if (carolSim !== null) await carolSim.service.close();
     }
   }, 90_000);
 });

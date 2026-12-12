@@ -61,6 +61,10 @@ export interface SendMediaInput {
   createdAt?: number;
   conversationId?: string;
   title?: string;
+  /** Quote target message id (hex), carried inside the encrypted header. */
+  replyToId?: string;
+  /** Explicit sender display name override; defaults to the vault self-contact. */
+  senderDisplayName?: string;
 }
 
 export interface SendGroupMediaInput extends Omit<SendMediaInput, 'peerDeviceIdHex' | 'conversationId' | 'meta'> {
@@ -84,6 +88,8 @@ export interface SendGroupTextInput {
   idHex?: string;
   createdAt?: number;
   title?: string;
+  replyToId?: string;
+  senderDisplayName?: string;
 }
 
 function formatDurationPreview(durationMs: number): string {
@@ -140,6 +146,25 @@ export interface SendTextInput {
   createdAt?: number;
   conversationId?: string;
   title?: string;
+  /** Quote target message id (hex), carried inside the encrypted inner payload. */
+  replyToId?: string;
+  /** Explicit sender display name override; defaults to the vault self-contact. */
+  senderDisplayName?: string;
+}
+
+/** Sanitize a peer-claimed display name from an encrypted envelope (hint only, never identity proof). */
+export function sanitizeSenderDisplayName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const name = value.trim().replace(/\s+/g, ' ').slice(0, 40).trim();
+  if (name.length === 0) return undefined;
+  if (/^dev_[0-9a-fA-F]{4}…/.test(name)) return undefined;
+  return name;
+}
+
+/** Validate a reply target id from an encrypted payload (16-byte hex). */
+export function sanitizeReplyToId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return /^[0-9a-fA-F]{32}$/.test(value) ? value.toLowerCase() : undefined;
 }
 
 export interface SendTextResult {
@@ -168,6 +193,8 @@ type InnerPayload =
       senderUserIdHex?: string;
       senderDeviceIdHex: string;
       peerUserIdHex?: string;
+      senderDisplayName?: string;
+      replyToId?: string;
     }
   | {
       kind: 'group-text';
@@ -177,6 +204,8 @@ type InnerPayload =
       senderUserIdHex: string;
       senderDeviceIdHex: string;
       text: string;
+      senderDisplayName?: string;
+      replyToId?: string;
     }
   | { kind: 'group-control'; meta: SignedGroupMetadata }
   | {
@@ -208,6 +237,8 @@ function parseInnerPayload(plaintext: Uint8Array): InnerPayload | { kind: 'legac
     const midHex = str('midHex');
     const senderDeviceIdHex = str('senderDeviceIdHex');
     if (text === null || midHex === null || senderDeviceIdHex === null) return { kind: 'invalid' };
+    const senderDisplayName = sanitizeSenderDisplayName(obj['senderDisplayName']);
+    const replyToId = sanitizeReplyToId(obj['replyToId']);
     return {
       kind: 'text',
       text,
@@ -215,6 +246,8 @@ function parseInnerPayload(plaintext: Uint8Array): InnerPayload | { kind: 'legac
       senderDeviceIdHex,
       ...(str('senderUserIdHex') !== null ? { senderUserIdHex: str('senderUserIdHex') as string } : {}),
       ...(str('peerUserIdHex') !== null ? { peerUserIdHex: str('peerUserIdHex') as string } : {}),
+      ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+      ...(replyToId !== undefined ? { replyToId } : {}),
     };
   }
   if (kind === 'group-text') {
@@ -228,7 +261,13 @@ function parseInnerPayload(plaintext: Uint8Array): InnerPayload | { kind: 'legac
       text === null || typeof epoch !== 'number') {
       return { kind: 'invalid' };
     }
-    return { kind: 'group-text', groupIdHex, epoch, midHex, senderUserIdHex, senderDeviceIdHex, text };
+    const senderDisplayName = sanitizeSenderDisplayName(obj['senderDisplayName']);
+    const replyToId = sanitizeReplyToId(obj['replyToId']);
+    return {
+      kind: 'group-text', groupIdHex, epoch, midHex, senderUserIdHex, senderDeviceIdHex, text,
+      ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+      ...(replyToId !== undefined ? { replyToId } : {}),
+    };
   }
   if (kind === 'group-control') {
     try {
@@ -455,6 +494,38 @@ export class MessagingService {
     };
   }
 
+  /**
+   * Own display name for encrypted envelopes: explicit override wins,
+   * otherwise the vault self-contact (set at onboarding / link install).
+   * The name only travels ratchet-encrypted; receivers treat it as a
+   * display hint for placeholder contacts, never as identity proof.
+   */
+  private async resolveOwnDisplayName(explicit?: string): Promise<string | undefined> {
+    const fromExplicit = sanitizeSenderDisplayName(explicit);
+    if (fromExplicit !== undefined) return fromExplicit;
+    if (this.ownDeviceIdHex === null) return undefined;
+    try {
+      const self = await this.vault.getContact(this.ownDeviceIdHex);
+      return sanitizeSenderDisplayName(self?.displayName);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Rename a contact locally (preserving verified + safety number). */
+  async renameContact(peerUserId: string, displayName: string): Promise<void> {
+    const name = displayName.trim().replace(/\s+/g, ' ').slice(0, 40);
+    if (name.length === 0) throw new Error('messaging: display name is empty');
+    const contact = await this.vault.getContact(peerUserId).catch(() => null);
+    await this.vault.putContact({
+      peerUserId,
+      displayName: name,
+      verified: contact?.verified ?? false,
+      safetyNumber: contact?.safetyNumber ?? null,
+    });
+    await this.vault.upsertConversation({ id: peerUserId, kind: 'direct', title: name }).catch(() => undefined);
+  }
+
   private async requireOwn(): Promise<{ ownDeviceId: Uint8Array; ownHex: string }> {
     if (this.ownDeviceId === null || this.ownDeviceIdHex === null) {
       await this.init();
@@ -498,6 +569,8 @@ export class MessagingService {
     const midHex = input.idHex ?? bytesToHex(this.randomBytes(16));
     const createdAt = input.createdAt ?? this.now();
     const conversationId = input.conversationId ?? input.peerDeviceIdHex;
+    const replyToId = sanitizeReplyToId(input.replyToId);
+    const senderDisplayName = await this.resolveOwnDisplayName(input.senderDisplayName);
 
     const directory = await this.loadDirectory();
     const ownUser = this.ownUserId(directory);
@@ -532,6 +605,8 @@ export class MessagingService {
         senderUserIdHex: ownUser ?? peerUser,
         senderDeviceIdHex: ownHex,
         peerUserIdHex: peerUser,
+        ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+        ...(replyToId !== undefined ? { replyToId } : {}),
       },
     });
     try {
@@ -560,6 +635,8 @@ export class MessagingService {
           ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
           senderDeviceIdHex: ownHex,
           peerUserIdHex: peerUser,
+          ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+          ...(replyToId !== undefined ? { replyToId } : {}),
         };
         const sent = await this.sendToDevice({
           recipientDeviceIdHex: recipient.deviceIdHex,
@@ -603,6 +680,8 @@ export class MessagingService {
     const conversationId = input.conversationId ?? input.peerDeviceIdHex;
     const meta = input.meta;
     const thumbnail = input.thumbnail ?? null;
+    const replyToId = sanitizeReplyToId(input.replyToId);
+    const senderDisplayName = await this.resolveOwnDisplayName(input.senderDisplayName);
 
     const directory = await this.loadDirectory();
     const ownUser = this.ownUserId(directory);
@@ -630,6 +709,8 @@ export class MessagingService {
       ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
       peerUserIdHex: peerUser,
       midHex,
+      ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+      ...(replyToId !== undefined ? { replyToIdHex: replyToId } : {}),
     };
     const payload = {
       ...mediaPayloadFor(meta, stored.hashHex, placeholderHash, input.data.length),
@@ -637,6 +718,8 @@ export class MessagingService {
       senderDeviceIdHex: ownHex,
       ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
       peerUserIdHex: peerUser,
+      ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+      ...(replyToId !== undefined ? { replyToId } : {}),
     };
     await this.vault.putMessage({
       id: midHex,
@@ -716,6 +799,8 @@ export class MessagingService {
     if (input.text.trim().length === 0) throw new Error('messaging: empty message');
     const midHex = input.idHex ?? bytesToHex(this.randomBytes(16));
     const createdAt = input.createdAt ?? this.now();
+    const replyToId = sanitizeReplyToId(input.replyToId);
+    const senderDisplayName = await this.resolveOwnDisplayName(input.senderDisplayName);
     const directory = await this.loadDirectory();
     const ownUser = this.ownUserId(directory);
     const plan = buildFanOutPlan(input.meta, this.directoryMap(directory), ownUser ?? '', ownHex);
@@ -733,6 +818,8 @@ export class MessagingService {
         midHex,
         senderUserIdHex: ownUser ?? ownHex,
         senderDeviceIdHex: ownHex,
+        ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+        ...(replyToId !== undefined ? { replyToId } : {}),
       },
     });
     try {
@@ -760,6 +847,8 @@ export class MessagingService {
           senderUserIdHex: ownUser ?? ownHex,
           senderDeviceIdHex: ownHex,
           text: input.text,
+          ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+          ...(replyToId !== undefined ? { replyToId } : {}),
         };
         const sent = await this.sendToDevice({
           recipientDeviceIdHex: recipient.deviceIdHex,
@@ -797,6 +886,8 @@ export class MessagingService {
     const createdAt = input.createdAt ?? this.now();
     const meta = input.meta;
     const thumbnail = input.thumbnail ?? null;
+    const replyToId = sanitizeReplyToId(input.replyToId);
+    const senderDisplayName = await this.resolveOwnDisplayName(input.senderDisplayName);
     const directory = await this.loadDirectory();
     const ownUser = this.ownUserId(directory);
     const plan = buildFanOutPlan(input.group, this.directoryMap(directory), ownUser ?? '', ownHex);
@@ -808,6 +899,8 @@ export class MessagingService {
       groupIdHex: input.groupIdHex,
       ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
       midHex,
+      ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+      ...(replyToId !== undefined ? { replyToIdHex: replyToId } : {}),
     };
     await this.vault.putMessage({
       id: midHex,
@@ -822,6 +915,8 @@ export class MessagingService {
         midHex,
         senderDeviceIdHex: ownHex,
         ...(ownUser !== null ? { senderUserIdHex: ownUser } : {}),
+        ...(senderDisplayName !== undefined ? { senderDisplayName } : {}),
+        ...(replyToId !== undefined ? { replyToId } : {}),
       },
     });
     try {
@@ -1033,6 +1128,7 @@ export class MessagingService {
     conversationKind: 'direct' | 'group';
     senderHex: string;
     senderUserIdHex?: string;
+    senderDisplayName?: string;
     kind: string;
     payload: unknown;
     preview: string;
@@ -1052,9 +1148,13 @@ export class MessagingService {
 
     if (conversationKind === 'direct') {
       // Learn an unknown sender as a contact (short device badge + safety).
+      // A name carried inside the encrypted envelope replaces the `dev_…`
+      // placeholder (first-contact without a QR scan); a name the user
+      // explicitly renamed locally is never overwritten by a peer claim.
+      const incomingName = sanitizeSenderDisplayName(input.senderDisplayName);
       const contact = await this.vault.getContact(conversationId).catch(() => null);
       if (contact === null) {
-        const displayName = `dev_${senderHex.slice(0, 4)}…${senderHex.slice(-4)}`;
+        const displayName = incomingName ?? `dev_${senderHex.slice(0, 4)}…${senderHex.slice(-4)}`;
         const safety = parsed.x3dh !== null
           ? await this.vault.safetyNumberFor(bytesToHex(parsed.x3dh.initiatorEd25519PublicKey)).catch(() => null)
           : null;
@@ -1070,6 +1170,13 @@ export class MessagingService {
             ed25519PubKeyHex: bytesToHex(parsed.x3dh.initiatorEd25519PublicKey),
           }).catch(() => undefined);
         }
+      } else if (incomingName !== undefined && /^dev_[0-9a-fA-F]{4}…/.test(contact.displayName)) {
+        await this.vault.putContact({
+          peerUserId: conversationId,
+          displayName: incomingName,
+          verified: contact.verified,
+          safetyNumber: contact.safetyNumber,
+        }).catch(() => undefined);
       }
     }
 
@@ -1156,6 +1263,8 @@ export class MessagingService {
       senderUserIdHex: senderUser,
       ...(routing.groupIdHex !== undefined ? { groupIdHex: routing.groupIdHex } : {}),
       ...(routing.peerUserIdHex !== undefined ? { peerUserIdHex: routing.peerUserIdHex } : {}),
+      ...(routing.senderDisplayName !== undefined ? { senderDisplayName: routing.senderDisplayName } : {}),
+      ...(routing.replyToIdHex !== undefined ? { replyToId: routing.replyToIdHex } : {}),
     };
     const basePreview = mediaPreview(decrypted.meta);
     await this.persistIncomingMessage({
@@ -1164,6 +1273,7 @@ export class MessagingService {
       conversationKind,
       senderHex,
       senderUserIdHex: senderUser,
+      ...(routing.senderDisplayName !== undefined ? { senderDisplayName: routing.senderDisplayName } : {}),
       kind: decrypted.meta.kind,
       payload,
       preview: conversationKind === 'group' && senderDisplay !== null && !senderIsOwn
@@ -1270,6 +1380,8 @@ export class MessagingService {
           midHex: inner.midHex,
           senderUserIdHex: senderUser,
           senderDeviceIdHex: senderHex,
+          ...(inner.senderDisplayName !== undefined ? { senderDisplayName: inner.senderDisplayName } : {}),
+          ...(inner.replyToId !== undefined ? { replyToId: inner.replyToId } : {}),
         },
         preview: senderIsOwn ? inner.text : `${member.displayName}: ${inner.text}`,
         parsed,
@@ -1298,6 +1410,9 @@ export class MessagingService {
       conversationKind: 'direct',
       senderHex,
       senderUserIdHex: senderUser,
+      ...(inner.kind === 'text' && inner.senderDisplayName !== undefined
+        ? { senderDisplayName: inner.senderDisplayName }
+        : {}),
       kind: 'text',
       payload: {
         text,
@@ -1305,6 +1420,10 @@ export class MessagingService {
         senderUserIdHex: senderUser,
         senderDeviceIdHex: senderHex,
         peerUserIdHex: peerUserForPayload,
+        ...(inner.kind === 'text' && inner.senderDisplayName !== undefined
+          ? { senderDisplayName: inner.senderDisplayName }
+          : {}),
+        ...(inner.kind === 'text' && inner.replyToId !== undefined ? { replyToId: inner.replyToId } : {}),
       },
       preview: text,
       parsed,

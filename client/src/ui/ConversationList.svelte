@@ -28,56 +28,58 @@
   );
 </script>
 
-<div class="relative flex h-full min-h-0 flex-col bg-surface text-on-surface md:bg-surface-sidebar">
-  <!-- Top app bar (56px) + safe area -->
-  <header class="border-b border-outline bg-surface px-lg md:border-outline-desktop md:bg-surface-sidebar" style="padding-top: env(safe-area-inset-top)">
-    <div class="flex h-14 items-center justify-between gap-md">
-      <div class="flex min-w-0 items-center gap-md">
-        <h1 class="font-headline text-headline-lg tracking-tight text-on-surface">NullWire</h1>
+<div class="relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-surface text-on-surface md:bg-surface-sidebar">
+  <!-- Top app bar (56px) + safe area: compact so nothing overlaps in 300px -->
+  <header class="shrink-0 border-b border-outline bg-surface px-md md:border-outline-desktop md:bg-surface-sidebar" style="padding-top: env(safe-area-inset-top)">
+    <div class="flex h-14 items-center justify-between gap-1.5">
+      <div class="flex min-w-0 items-center gap-1.5">
+        <h1 class="shrink-0 font-headline text-headline-lg tracking-tight whitespace-nowrap text-on-surface">NullWire</h1>
         <RelayStatusPill
+          compact
           connected={store.isConnected}
           connecting={store.connection === 'connecting' || store.connection === 'authenticating'}
           rttMs={store.rttMs}
         />
       </div>
-      <div class="flex shrink-0 items-center gap-sm">
+      <div class="flex shrink-0 items-center gap-1.5">
         <button
           type="button"
           aria-label="Create group"
           onclick={onCreateGroup}
-          class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card focus-visible:outline-2 focus-visible:outline-primary active:scale-95"
+          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card focus-visible:outline-2 focus-visible:outline-primary active:scale-95"
         >
-          <Icon name="users" size={18} />
+          <Icon name="users" size={17} />
         </button>
         <button
           type="button"
           aria-label="Add friend or scan QR code"
           onclick={onAddFriend}
-          class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card focus-visible:outline-2 focus-visible:outline-primary active:scale-95"
+          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card focus-visible:outline-2 focus-visible:outline-primary active:scale-95"
         >
-          <Icon name="qr" size={18} />
+          <Icon name="qr" size={17} />
         </button>
         <button
           type="button"
           aria-label="Settings"
           onclick={onOpenSettings}
-          class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card focus-visible:outline-2 focus-visible:outline-primary active:scale-95"
+          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card focus-visible:outline-2 focus-visible:outline-primary active:scale-95"
         >
-          <Icon name="settings" size={18} />
+          <Icon name="settings" size={17} />
         </button>
       </div>
     </div>
   </header>
 
-  <!-- Local encrypted search -->
-  <section class="px-lg pt-md pb-sm" aria-label="Local encrypted search">
+  <!-- Local encrypted search (Ctrl/Cmd+K focuses this input) -->
+  <section class="shrink-0 px-lg pt-md pb-sm" aria-label="Local encrypted search">
     <div class="flex h-10 w-full items-center gap-sm rounded-full border border-outline bg-surface-elevated px-md focus-within:border-on-surface-muted">
       <Icon name="search" size={18} class="shrink-0 text-on-surface-muted" />
       <input
+        id="conversation-search"
         type="search"
         aria-label="Search encrypted chats locally"
-        placeholder="Search encrypted chats locally..."
-        class="w-full border-none bg-transparent p-0 font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:outline-none"
+        placeholder="Search chats..."
+        class="w-full min-w-0 border-none bg-transparent p-0 font-body text-body-sm text-on-surface placeholder:text-on-surface-muted focus:outline-none"
         bind:value={query}
       />
       <Icon name="lock" size={16} class="shrink-0 text-on-surface-muted" />
@@ -159,11 +161,20 @@
     {/if}
   </section>
 
-  <!-- Desktop pinned mini status -->
-  <footer class="hidden items-center gap-xs border-t border-outline-desktop bg-surface-sidebar px-md py-md md:flex">
+  <!-- Desktop pinned mini status: short local copy + full relay status -->
+  <footer class="hidden shrink-0 items-center gap-xs border-t border-outline-desktop bg-surface-sidebar px-md py-md md:flex">
     <Icon name="lock" size={14} class="shrink-0 text-primary" />
-    <span class="truncate font-mono text-mono-sm text-on-surface-muted">
-      Zero Server Storage • Encrypted on this device
+    <span class="min-w-0 flex-1 truncate font-mono text-mono-sm text-on-surface-muted">
+      Zero-disk • Encrypted locally
+    </span>
+    <span class="shrink-0 font-mono text-mono-sm text-on-surface-muted tabular-nums" title="Relay status">
+      {store.isConnected
+        ? store.rttMs !== null
+          ? `RELAY • ${Math.round(store.rttMs)}ms`
+          : 'RELAY'
+        : store.connection === 'connecting' || store.connection === 'authenticating'
+          ? 'CONNECTING'
+          : 'OFFLINE'}
     </span>
   </footer>
 
@@ -178,7 +189,7 @@
   </button>
 
   <!-- Mobile bottom tabs: Chats | Calls | Vault -->
-  <nav aria-label="Primary navigation" class="border-t border-outline bg-surface md:hidden" style="padding-bottom: env(safe-area-inset-bottom)">
+  <nav aria-label="Primary navigation" class="shrink-0 border-t border-outline bg-surface md:hidden" style="padding-bottom: env(safe-area-inset-bottom)">
     <div role="tablist" aria-label="Primary sections" class="grid h-14 grid-cols-3">
       <button
         type="button"

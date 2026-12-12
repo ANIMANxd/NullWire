@@ -59,6 +59,7 @@
     key: 'M8 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM10.8 11.2L20 2M16 6l3 3M13.5 8.5l2 2',
     laptop: 'M4 5h16v11H4zM2 19h20M12 16v3',
     smartphone: 'M7 2h10v20H7zM11 18.5h2',
+    reply: 'M9 5L4 10l5 5M4 10h10a6 6 0 0 1 6 6v3',
   } as const;
 
   export type IconName = keyof typeof ICON_PATHS;

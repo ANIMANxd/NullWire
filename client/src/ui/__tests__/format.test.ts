@@ -5,8 +5,12 @@ import {
   formatBytes,
   formatChatTime,
   formatDurationMs,
+  formatMessageDayDivider,
   formatSafetyDigits,
   initialsOf,
+  isSameCalendarDay,
+  messagePreviewText,
+  normalizedBarHeights,
   payloadText,
 } from '../format';
 
@@ -46,6 +50,35 @@ describe('chat formatting helpers', () => {
     expect(formatDurationMs(24_000)).toBe('0:24');
     expect(formatDurationMs(65_000)).toBe('1:05');
     expect(formatDurationMs(300_000)).toBe('5:00');
+  });
+
+  it('formatMessageDayDivider: Today / Yesterday / 12 Dec / prior year', () => {
+    const now = new Date(2026, 11, 12, 15, 30).getTime();
+    expect(formatMessageDayDivider(new Date(2026, 11, 12, 0, 1).getTime(), now)).toBe('Today');
+    expect(formatMessageDayDivider(new Date(2026, 11, 11, 23, 59).getTime(), now)).toBe('Yesterday');
+    expect(formatMessageDayDivider(new Date(2026, 11, 2, 9, 0).getTime(), now)).toBe('2 Dec');
+    expect(formatMessageDayDivider(new Date(2025, 11, 12, 9, 0).getTime(), now)).toBe('12 Dec 2025');
+    expect(isSameCalendarDay(new Date(2026, 11, 12, 1, 0).getTime(), new Date(2026, 11, 12, 23, 0).getTime())).toBe(true);
+    expect(isSameCalendarDay(new Date(2026, 11, 12, 23, 0).getTime(), new Date(2026, 11, 13, 0, 0).getTime())).toBe(false);
+  });
+
+  it('normalizedBarHeights scales peaks to [18,100] relative to clip max', () => {
+    const heights = normalizedBarHeights([0.01, 0.02, 0.04], 3);
+    expect(heights).toHaveLength(3);
+    expect(Math.max(...heights)).toBe(100);
+    expect(Math.min(...heights)).toBeGreaterThanOrEqual(18);
+    expect(normalizedBarHeights([], 28)).toHaveLength(28);
+    expect(normalizedBarHeights([0, 0, 0], 4)).toEqual([18, 18, 18, 18]);
+    // A quiet clip (max 0.04) still renders a full-height peak bar.
+    expect(heights[2]).toBe(100);
+  });
+
+  it('messagePreviewText summarizes kinds for reply quotes', () => {
+    expect(messagePreviewText({ kind: 'text', text: '  hello\n world  ' })).toBe('hello world');
+    expect(messagePreviewText({ kind: 'image' })).toBe('Photo');
+    expect(messagePreviewText({ kind: 'voice' })).toBe('Voice note');
+    expect(messagePreviewText({ kind: 'file', filename: 'a.pdf' })).toBe('a.pdf');
+    expect(messagePreviewText({ kind: 'file' })).toBe('File');
   });
 
   it('payloadText extracts {text} and plain strings', () => {

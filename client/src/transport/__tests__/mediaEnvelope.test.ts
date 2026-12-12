@@ -52,6 +52,30 @@ describe('media header codec', () => {
     expect(decoded.peaks).toEqual([]);
   });
 
+  it('round-trips v3 sender display name + reply id (encrypted header only)', () => {
+    const withExtras: MediaHeader = {
+      ...header,
+      midHex: 'ab'.repeat(16),
+      senderDisplayName: 'Aarav Mehta',
+      replyToIdHex: 'cd'.repeat(16),
+    };
+    const decoded = decodeMediaHeader(encodeMediaHeader(withExtras));
+    expect(decoded.senderDisplayName).toBe('Aarav Mehta');
+    expect(decoded.replyToIdHex).toBe('cd'.repeat(16));
+    expect(decoded.midHex).toBe('ab'.repeat(16));
+  });
+
+  it('decodes a v2 header (version byte flipped, no v3 trailer fields)', () => {
+    const v3 = encodeMediaHeader({ ...header, midHex: 'ab'.repeat(16) });
+    const v2 = v3.slice();
+    v2[4] = 2; // version offset: magic(4) then version u8
+    const decoded = decodeMediaHeader(v2);
+    expect(decoded.kind).toBe('voice');
+    expect(decoded.midHex).toBe('ab'.repeat(16));
+    expect(decoded.senderDisplayName).toBeUndefined();
+    expect(decoded.replyToIdHex).toBeUndefined();
+  });
+
   it('rejects bad magic, truncated, and trailing bytes', () => {
     const good = encodeMediaHeader(header);
     const bad = good.slice();
