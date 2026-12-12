@@ -6,7 +6,7 @@ import { MemoryMediaBackend } from '../../storage/mediaStore';
 import type { WsSocketLike } from '../../transport/wsClient';
 import { VaultClient, type VaultPort } from '../../workers/vaultClient';
 import { VaultService } from '../../workers/vaultService';
-import { ChatStore } from '../chatStore.svelte';
+import { ChatStore, mapCallOutcome, vaultErrorCodeFor } from '../chatStore.svelte';
 import { encodeContactCard, parseContactCard } from '../contactCard';
 
 /** Direct VaultService port (no real Worker needed in Node tests). */
@@ -160,5 +160,29 @@ describe('ChatStore onboarding + pagination', () => {
     store.close();
     await service.close();
     await bob.service.close();
+  });
+});
+
+describe('Bug 1/4 pure helpers', () => {
+  it('vaultErrorCodeFor maps failures to safe diagnostic codes', () => {
+    expect(vaultErrorCodeFor('vault: already open in another tab')).toBe('ERR_LOCK_BUSY');
+    expect(vaultErrorCodeFor('vault: backend busy — OPFS access handle unavailable')).toBe('ERR_OPFS_HANDLE');
+    expect(vaultErrorCodeFor('vault: migration failed (Error)')).toBe('ERR_MIGRATION');
+    expect(vaultErrorCodeFor('vault: unable to unlock (passwordless unlock failed)')).toBe('ERR_KEY_MISMATCH');
+    expect(vaultErrorCodeFor('vault: unable to unlock with the provided master key')).toBe('ERR_KEY_MISMATCH');
+    expect(vaultErrorCodeFor('something else entirely')).toBe('ERR_VAULT_OPEN');
+  });
+
+  it('mapCallOutcome covers completed/missed/declined/failed', () => {
+    const started = 1_000;
+    expect(mapCallOutcome({ direction: 'out', endReason: 'hangup', startedAt: started })).toBe('completed');
+    expect(mapCallOutcome({ direction: 'in', endReason: 'remote', startedAt: started })).toBe('completed');
+    expect(mapCallOutcome({ direction: 'in', endReason: 'missed', startedAt: null })).toBe('missed');
+    expect(mapCallOutcome({ direction: 'in', endReason: 'timeout', startedAt: null })).toBe('missed');
+    expect(mapCallOutcome({ direction: 'out', endReason: 'timeout', startedAt: null })).toBe('failed');
+    expect(mapCallOutcome({ direction: 'in', endReason: 'declined', startedAt: null })).toBe('declined');
+    expect(mapCallOutcome({ direction: 'out', endReason: 'declined', startedAt: null })).toBe('declined');
+    expect(mapCallOutcome({ direction: 'out', endReason: 'failed', startedAt: started })).toBe('failed');
+    expect(mapCallOutcome({ direction: 'out', endReason: 'hangup', startedAt: null })).toBe('failed');
   });
 });

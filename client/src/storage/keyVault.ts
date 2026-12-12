@@ -39,7 +39,12 @@ export interface KeyVaultStore {
   getCryptoKey(): Promise<CryptoKey | null>;
   setCryptoKey(key: CryptoKey): Promise<void>;
   clearCryptoKey(): Promise<void>;
+  /** Wipe every stored wrap (local-vault reset). Optional for test doubles. */
+  clearAll?(): Promise<void>;
 }
+
+/** Metadata keys whose presence means a vault was already set up (Bug 1). */
+export const KEYVAULT_METADATA_KEYS: readonly string[] = [META_PASSWORDLESS, META_PASSPHRASE];
 
 /** OS keyring integration hook (Tauri desktop, Prompt 10). */
 export interface KeyringHook {
@@ -160,6 +165,19 @@ export class IdbKeyVaultStore implements KeyVaultStore {
       db.close();
     }
   }
+
+  async clearAll(): Promise<void> {
+    const db = await this.open();
+    try {
+      for (const storeName of ['meta', 'cryptokeys'] as const) {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).clear();
+        await idbTransactionDone(tx);
+      }
+    } finally {
+      db.close();
+    }
+  }
 }
 
 /** In-memory store for Node/Vitest and ephemeral sessions. */
@@ -188,6 +206,11 @@ export class MemoryKeyVaultStore implements KeyVaultStore {
   }
 
   async clearCryptoKey(): Promise<void> {
+    this.cryptoKey = null;
+  }
+
+  async clearAll(): Promise<void> {
+    this.metadata.clear();
     this.cryptoKey = null;
   }
 }
@@ -258,6 +281,27 @@ export class KeyVault {
 
   isUnlocked(): boolean {
     return this.masterKey !== null;
+  }
+
+  /**
+   * True when any wrap material already exists in the store (Bug 1):
+   * passwordless metadata, passphrase metadata, or the non-extractable
+   * wrap CryptoKey. Callers must NEVER generate a fresh master key over
+   * an existing setup — doing so orphans the database sealed under the
+   * old key and permanently breaks unlock. Probe errors propagate so
+   * the caller can fail closed instead of guessing "not set up".
+   */
+  async hasAnySetup(): Promise<boolean> {
+    if (this.keyringHook !== null) {
+      const loaded = await this.keyringHook.loadMasterKey(KEYRING_ID);
+      return loaded !== null;
+    }
+    const [passwordless, passphrase, wrapKey] = await Promise.all([
+      this.store.getMetadata(META_PASSWORDLESS),
+      this.store.getMetadata(META_PASSPHRASE),
+      this.store.getCryptoKey(),
+    ]);
+    return passwordless !== null || passphrase !== null || wrapKey !== null;
   }
 
   /** Copy of the master key (worker-internal use); throws when locked. */

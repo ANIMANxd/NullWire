@@ -528,3 +528,90 @@ describe('VaultClient RPC over a simulated worker port', () => {
     await host.close();
   });
 });
+
+// Bug 1 regressions: init({create:true}) must NEVER overwrite an
+// existing wrapped master key after a transient unlock failure (that
+// permanently orphaned the DB sealed under the old key), and resetVault
+// must wipe key material + stored data so a fresh vault can be created.
+describe('VaultHost unlock safety + reset (Bug 1)', () => {
+  function makeHost(store: MemoryKeyVaultStore, backend: MemoryBackend, mediaBackend: MemoryMediaBackend): VaultHost {
+    return new VaultHost({ keyVaultStore: store, backend, mediaBackend, lockManager: null });
+  }
+
+  it('does not regenerate the master key when passwordless unlock fails on an existing setup', async () => {
+    const store = new MemoryKeyVaultStore();
+    const backend = new MemoryBackend();
+    const mediaBackend = new MemoryMediaBackend();
+    const host1 = makeHost(store, backend, mediaBackend);
+    await host1.init({ create: true });
+    const originalMeta = await store.getMetadata('wrapped-passwordless');
+    expect(originalMeta).not.toBeNull();
+    await host1.close();
+
+    // Corrupt the wrapped ciphertext (simulates any transient/decrypt
+    // failure): unlockPasswordless now fails, but the setup EXISTS.
+    const meta = JSON.parse(originalMeta as string) as { ivHex: string; ctHex: string };
+    const corrupted = { ...meta, ctHex: (meta.ctHex[0] === '0' ? '1' : '0') + meta.ctHex.slice(1) };
+    const corruptedRaw = JSON.stringify(corrupted);
+    await store.setMetadata('wrapped-passwordless', corruptedRaw);
+
+    const host2 = makeHost(store, backend, mediaBackend);
+    await expect(host2.init({ create: true })).rejects.toThrowError(/unable to unlock/);
+    // The stored wrap was NOT overwritten with a fresh master key.
+    expect(await store.getMetadata('wrapped-passwordless')).toBe(corruptedRaw);
+  });
+
+  it('resetVault wipes key material and data; a fresh vault can then be created', async () => {
+    const store = new MemoryKeyVaultStore();
+    const backend = new MemoryBackend();
+    const mediaBackend = new MemoryMediaBackend();
+    const host = makeHost(store, backend, mediaBackend);
+    await host.init({ create: true });
+    await host.handle('putContact', { peerUserId: 'u-reset', displayName: 'Before Reset' });
+    expect((await host.handle('getContact', { peerUserId: 'u-reset' })) as { displayName: string }).toMatchObject({
+      displayName: 'Before Reset',
+    });
+
+    await host.resetVault();
+    expect(await store.getMetadata('wrapped-passwordless')).toBeNull();
+    expect(await store.getCryptoKey()).toBeNull();
+
+    await host.init({ create: true });
+    expect(await host.handle('getContact', { peerUserId: 'u-reset' })).toBeNull();
+    expect(await store.getMetadata('wrapped-passwordless')).not.toBeNull();
+    await host.close();
+  });
+
+  it('VaultClient.close terminates the underlying worker port (lock/handle release)', () => {
+    let terminated = false;
+    const port: VaultPort = {
+      postMessage: () => undefined,
+      addEventListener: () => undefined,
+      terminate: () => {
+        terminated = true;
+      },
+    };
+    const client = new VaultClient(port);
+    client.close();
+    expect(terminated).toBe(true);
+  });
+
+  it('putCallLog/listCallLogs round-trip through the host RPC surface', async () => {
+    const host = makeHost(new MemoryKeyVaultStore(), new MemoryBackend(), new MemoryMediaBackend());
+    await host.init({ create: true });
+    await host.handle('putCallLog', {
+      id: 'call-rpc-1',
+      conversationId: 'conv-peer',
+      peerUserId: 'peer-1',
+      mediaType: 'voice',
+      direction: 'incoming',
+      outcome: 'missed',
+      durationSec: 0,
+      createdAt: 123_456,
+    });
+    const logs = (await host.handle('listCallLogs', { limit: 10 })) as Array<{ id: string; outcome: string }>;
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({ id: 'call-rpc-1', outcome: 'missed' });
+    await host.close();
+  });
+});

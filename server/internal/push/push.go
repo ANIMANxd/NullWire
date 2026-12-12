@@ -158,6 +158,17 @@ func New(cfg Config) *Dispatcher {
 // Enabled reports whether this dispatcher can actually send pushes.
 func (d *Dispatcher) Enabled() bool { return d != nil && d.sender != nil }
 
+// PublicKey returns the configured VAPID public key for the public
+// /api/push-config endpoint. It is public by design (browsers need it to
+// subscribe); the private key and subject are never exposed. Returns ""
+// when push is disabled.
+func (d *Dispatcher) PublicKey() string {
+	if !d.Enabled() {
+		return ""
+	}
+	return d.cfg.PublicKey
+}
+
 // Register stores (replacing any previous) the subscription for an
 // authenticated device. It is RAM-only and is the target of every
 // PUSH_REGISTER frame; clients re-send it on every WS auth because a

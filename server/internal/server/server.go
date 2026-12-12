@@ -19,6 +19,7 @@ package server
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -137,6 +138,7 @@ func New(cfg Config, verifier *auth.Verifier, registry *hub.Registry, prekeys *h
 	s.handshake = newIPHandshakeLimiter(cfg.HandshakeBurst, float64(cfg.HandshakeBurst)/60.0, s.now)
 	s.mux = http.NewServeMux()
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
+	s.mux.HandleFunc("/api/push-config", s.handlePushConfig)
 	s.mux.HandleFunc("/ws", s.handleWSHTTP)
 	if cfg.StaticDir != "" {
 		s.mux.Handle("/", s.staticHandler())
@@ -250,6 +252,31 @@ func (s *Server) Run(ctx context.Context) error {
 	case err := <-serveErr:
 		return err
 	}
+}
+
+// handlePushConfig serves GET /api/push-config (Bug 5): whether push is
+// enabled plus the PUBLIC VAPID key only, so clients can subscribe with
+// the relay's current key instead of relying on a build-time env var.
+// Zero secrets/metadata: no private key, subject, endpoints, or counts.
+func (s *Server) handlePushConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
+	enabled := s.push.Enabled()
+	body, err := json.Marshal(struct {
+		Enabled        bool   `json:"enabled"`
+		VapidPublicKey string `json:"vapidPublicKey"`
+	}{Enabled: enabled, VapidPublicKey: s.push.PublicKey()})
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {

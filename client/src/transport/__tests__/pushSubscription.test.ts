@@ -5,10 +5,13 @@ import {
   currentPushSubscriptionPayload,
   disablePushNotifications,
   enablePushNotifications,
+  fetchPushConfig,
   getPushUiState,
   isIosDevice,
   needsHomeScreenForPush,
+  relayHttpBaseUrl,
   serializePushSubscription,
+  showTestNotification,
   urlBase64ToUint8Array,
   type NotificationLike,
   type PushEnvironment,
@@ -217,5 +220,58 @@ describe('enable/disable + UI state', () => {
     const env = fakeEnv({ permission: 'granted', subscription: sub });
     await expect(disablePushNotifications(env)).resolves.toBe(true);
     expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('relay push-config endpoint client (Bug 5)', () => {
+  it('relayHttpBaseUrl maps ws/wss/bare hosts to http(s) origins', () => {
+    expect(relayHttpBaseUrl('ws://127.0.0.1:18131/ws')).toBe('http://127.0.0.1:18131');
+    expect(relayHttpBaseUrl('wss://relay.example.com/ws')).toBe('https://relay.example.com');
+    expect(relayHttpBaseUrl('127.0.0.1:8080')).toBe('http://127.0.0.1:8080');
+    expect(relayHttpBaseUrl('')).toBeNull();
+  });
+
+  it('fetchPushConfig returns the public key when enabled, disabled shape when not', async () => {
+    const okFetch = async (url: string) => ({
+      ok: true,
+      json: async () => {
+        expect(url).toBe('https://relay.example.com/api/push-config');
+        return { enabled: true, vapidPublicKey: VAPID };
+      },
+    });
+    await expect(fetchPushConfig('wss://relay.example.com/ws', okFetch)).resolves.toEqual({
+      enabled: true,
+      vapidPublicKey: VAPID,
+    });
+
+    const disabledFetch = async () => ({ ok: true, json: async () => ({ enabled: false, vapidPublicKey: '' }) });
+    await expect(fetchPushConfig('ws://127.0.0.1:8080/ws', disabledFetch)).resolves.toEqual({
+      enabled: false,
+      vapidPublicKey: '',
+    });
+
+    const failingFetch = async () => {
+      throw new Error('network down');
+    };
+    await expect(fetchPushConfig('ws://127.0.0.1:8080/ws', failingFetch)).resolves.toBeNull();
+  });
+
+  it('showTestNotification shows via the SW registration only when granted', async () => {
+    const shown: Array<{ title: string; body?: string }> = [];
+    const env = fakeEnv({ permission: 'granted' });
+    const grantedEnv: PushEnvironment = {
+      ...env,
+      serviceWorkerReady: Promise.resolve({
+        pushManager: env.manager,
+        showNotification: async (title: string, options?: { body?: string }) => {
+          shown.push({ title, body: options?.body });
+        },
+      }),
+    };
+    await expect(showTestNotification(grantedEnv)).resolves.toBe(true);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]?.title).toBe('NullWire');
+
+    await expect(showTestNotification(fakeEnv({ permission: 'default' }))).resolves.toBe(false);
   });
 });

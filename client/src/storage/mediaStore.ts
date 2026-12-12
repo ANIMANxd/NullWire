@@ -101,10 +101,22 @@ export class OpfsMediaBackend implements MediaBlobBackend {
   async list(): Promise<string[]> {
     const names: string[] = [];
     const dir = this.requireDir();
-    // FileSystemDirectoryHandle async iteration (workers/browsers).
-    const iterable = dir as unknown as AsyncIterable<FileSystemHandle>;
+    // Bug 1 root cause: iterating the directory handle directly
+    // (`for await (const e of dir)`) does NOT yield usable handles in
+    // Chrome — entries arrive without a string `.name`, so
+    // MediaStore.rebuildIndex crashed on the first stored media file
+    // and every reopen after any media existed failed to unlock.
+    // `dir.values()` yields proper FileSystemHandles with names.
+    const handle = dir as FileSystemDirectoryHandle & {
+      values?: () => AsyncIterable<FileSystemHandle>;
+    };
+    const iterable: AsyncIterable<FileSystemHandle> =
+      typeof handle.values === 'function'
+        ? handle.values()
+        : (dir as unknown as AsyncIterable<FileSystemHandle>);
     for await (const entry of iterable) {
-      names.push(entry.name);
+      const name = (entry as FileSystemHandle | undefined)?.name;
+      if (typeof name === 'string' && name.length > 0) names.push(name);
     }
     return names;
   }
@@ -285,7 +297,7 @@ export class MediaStore {
     this.index.clear();
     this.totalBytes = 0;
     for (const name of await this.backend.list()) {
-      if (!name.endsWith('.enc')) {
+      if (typeof name !== 'string' || !name.endsWith('.enc')) {
         continue;
       }
       const size = await this.backend.stat(name);
@@ -432,7 +444,7 @@ export class MediaStore {
   async listHashes(): Promise<string[]> {
     const names = await this.backend.list();
     return names
-      .filter((n) => n.endsWith('.enc'))
+      .filter((n): n is string => typeof n === 'string' && n.endsWith('.enc'))
       .map((n) => n.slice(0, -4))
       .sort();
   }
@@ -442,7 +454,7 @@ export class MediaStore {
     const names = await this.backend.list();
     let removed = 0;
     for (const name of names) {
-      if (!name.endsWith('.enc')) continue;
+      if (typeof name !== 'string' || !name.endsWith('.enc')) continue;
       await this.backend.delete(name);
       removed += 1;
     }

@@ -42,16 +42,19 @@
       store.pushState === 'unconfigured' ||
       store.pushState === 'denied',
   );
+  // Exact Push Status strings (Bug 5 diagnostics).
   const pushStatusText = $derived(
     store.pushState === 'on'
-      ? 'On. A generic wake notification alerts you to new encrypted messages while offline — it never contains sender or message text.'
+      ? 'Active'
       : store.pushState === 'denied'
-        ? 'Notifications are blocked for NullWire in your browser settings.'
+        ? 'Permission blocked'
         : store.pushState === 'unconfigured'
-          ? 'Notifications are not configured in this build (missing VAPID public key).'
+          ? 'Relay VAPID keys not set'
           : store.pushState === 'unsupported'
-            ? 'This browser does not support web push notifications.'
-            : 'Off. Enable a generic wake notification for new encrypted messages while offline — no sender or message text is ever included.',
+            ? 'Service Worker unavailable'
+            : store.pushState === 'needs-home-screen'
+              ? 'Install to Home Screen first (iOS)'
+              : 'Off',
   );
 
   /**
@@ -317,7 +320,20 @@
               ></span>
             </button>
           </div>
-          <span class="font-body text-body-sm text-on-surface-muted">{pushStatusText}</span>
+          <span class="font-body text-body-sm text-on-surface-muted">
+            Push Status: <span class="font-mono text-mono-sm tabular-nums">{pushStatusText}</span>
+          </span>
+          {#if pushOn}
+            <button
+              type="button"
+              disabled={store.pushBusy}
+              onclick={() => void store.sendTestPush()}
+              class="inline-flex min-h-[40px] items-center justify-center gap-xs self-start rounded-full border border-outline bg-surface-card px-md font-label text-label-md text-on-surface transition-colors hover:bg-surface-active-row active:scale-95 disabled:opacity-50"
+            >
+              <Icon name="bell" size={15} />
+              <span>Send Test Push</span>
+            </button>
+          {/if}
           {#if pushNeedsHomeScreen}
             <span class="font-body text-body-sm text-warning">
               On iPhone/iPad: tap Share -> Add to Home Screen first to enable free notifications

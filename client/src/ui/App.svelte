@@ -5,11 +5,13 @@
   import { shortDeviceId } from '../state/contactCard';
   import AddFriend from './AddFriend.svelte';
   import CallOverlay from './CallOverlay.svelte';
+  import CallsList from './CallsList.svelte';
   import ChatView from './ChatView.svelte';
   import ConversationInspector from './ConversationInspector.svelte';
   import ConversationList from './ConversationList.svelte';
   import CreateGroupModal from './CreateGroupModal.svelte';
   import Icon from './icons/Icon.svelte';
+  import ImageLightbox from './ImageLightbox.svelte';
   import Onboarding from './Onboarding.svelte';
   import SettingsSheet from './SettingsSheet.svelte';
 
@@ -19,6 +21,7 @@
   let showCreateGroup = $state(false);
   let showSettings = $state(false);
   let mobilePanel = $state<'none' | 'calls' | 'vault'>('none');
+  let confirmReset = $state(false);
 
   function focusLocalSearch(): void {
     if (store.chatOpenMobile && typeof window !== 'undefined' && window.innerWidth < 768) {
@@ -45,14 +48,24 @@
     }
   }
 
+  function onPageHide(): void {
+    // Release the vault worker promptly so its Web Lock + OPFS handles
+    // do not linger into the next page load (Bug 1 fix 1).
+    store.close();
+  }
+
   onMount(() => {
     void store.boot();
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', onGlobalKeydown);
+      window.addEventListener('pagehide', onPageHide);
+      window.addEventListener('beforeunload', onPageHide);
     }
     return () => {
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onGlobalKeydown);
+        window.removeEventListener('pagehide', onPageHide);
+        window.removeEventListener('beforeunload', onPageHide);
       }
       store.close();
     };
@@ -84,18 +97,56 @@
   </main>
 {:else if store.phase === 'error' && store.own === null}
   <main class="flex h-dvh w-full items-center justify-center overflow-hidden bg-surface px-lg">
-    <section class="flex max-w-[28rem] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
+    <section class="flex w-full max-w-[28rem] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
       <Icon name="alert" size={24} class="text-danger" />
       <p class="font-body text-body-sm text-on-surface">
         {store.errorMessage ?? 'Something went wrong opening the vault.'}
       </p>
+      {#if store.vaultErrorCode !== null}
+        <p class="rounded-sm border border-outline bg-surface px-sm py-xs font-mono text-mono-sm text-on-surface-muted tabular-nums" role="status">
+          {store.vaultErrorCode}
+        </p>
+      {/if}
       <button
         type="button"
-        onclick={() => window.location.reload()}
-        class="inline-flex min-h-[44px] items-center justify-center rounded-full bg-primary px-lg font-label text-label-md text-on-primary active:scale-95"
+        onclick={() => {
+          confirmReset = false;
+          void store.retryBoot();
+        }}
+        class="inline-flex min-h-[44px] w-full items-center justify-center rounded-full bg-primary px-lg font-label text-label-md text-on-primary active:scale-95"
       >
-        Reload
+        Retry Unlock
       </button>
+      {#if confirmReset}
+        <p class="font-body text-body-sm text-danger">
+          Erase the local vault on this device? Local chats will be erased unless backed up.
+        </p>
+        <button
+          type="button"
+          onclick={() => {
+            confirmReset = false;
+            void store.resetLocalVault();
+          }}
+          class="inline-flex min-h-[44px] w-full items-center justify-center rounded-full border border-danger bg-surface-elevated px-lg font-label text-label-md text-danger active:scale-95"
+        >
+          Yes, erase local vault
+        </button>
+        <button
+          type="button"
+          onclick={() => (confirmReset = false)}
+          class="inline-flex min-h-[40px] items-center justify-center rounded-full px-lg font-label text-label-md text-on-surface-muted active:scale-95"
+        >
+          Keep my vault
+        </button>
+      {:else}
+        <button
+          type="button"
+          onclick={() => (confirmReset = true)}
+          class="inline-flex min-h-[40px] items-center justify-center rounded-full px-lg font-label text-label-md text-on-surface-muted active:scale-95"
+        >
+          Reset Local Vault
+        </button>
+      {/if}
     </section>
   </main>
 {:else if store.phase === 'onboarding'}
@@ -108,7 +159,7 @@
       : 'xl:grid-cols-[300px_minmax(0,1fr)]'}"
   >
     <aside
-      class="h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-surface md:w-auto md:border-r md:border-outline-desktop md:bg-surface-sidebar {store.chatOpenMobile
+      class="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden bg-surface md:w-auto md:border-r md:border-outline-desktop md:bg-surface-sidebar {store.chatOpenMobile
         ? 'hidden md:flex'
         : 'flex'}"
       aria-label="Conversations"
@@ -130,11 +181,11 @@
       />
     </aside>
 
-    <main class="h-full min-h-0 min-w-0 flex-col overflow-hidden {store.chatOpenMobile ? 'flex' : 'hidden md:flex'}" aria-label="Active chat">
+    <main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden {store.chatOpenMobile ? 'flex' : 'hidden md:flex'}" aria-label="Active chat">
       {#if store.activeConversation !== null}
         <ChatView {store} />
       {:else}
-        <div class="flex h-full flex-col items-center justify-center gap-md px-lg text-center">
+        <div class="flex min-h-0 flex-1 flex-col items-center justify-center gap-md px-lg text-center">
           <Icon name="lock" size={28} class="text-on-surface-muted" />
           <p class="font-title text-title-md text-on-surface">No conversation selected</p>
           <p class="max-w-[320px] font-body text-body-sm text-on-surface-muted">
@@ -223,6 +274,8 @@
 
 <CallOverlay {store} />
 
+<ImageLightbox {store} />
+
 {#if mobilePanel !== 'none'}
   <div
     class="fixed inset-0 z-50 flex items-end justify-center md:hidden"
@@ -251,11 +304,12 @@
         </button>
       </header>
       {#if mobilePanel === 'calls'}
-        <p class="rounded-md border border-outline bg-surface-elevated p-md font-body text-body-sm text-on-surface-muted">
-          Start voice and video calls from the phone and camera buttons in a chat header. Calls
-          are end-to-end encrypted; media flows direct P2P or via TURN — never through the relay
-          mailbox.
-        </p>
+        <CallsList
+          {store}
+          onCallStarted={() => {
+            mobilePanel = 'none';
+          }}
+        />
       {:else}
         <section class="flex flex-col gap-xs rounded-md border border-outline bg-surface-elevated p-md" aria-label="Vault status">
           <span class="font-label text-label-md text-on-surface">{store.displayName || 'You'}</span>

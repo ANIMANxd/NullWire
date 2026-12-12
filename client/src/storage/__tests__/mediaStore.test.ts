@@ -93,6 +93,32 @@ describe('MediaStore (encrypted at rest in OPFS-style blobs)', () => {
     store.close();
   });
 
+  // Bug 1 root-cause regression: Chrome's OPFS directory async iterator
+  // (used by the old OpfsMediaBackend.list) yields entries without a
+  // usable `.name`, so rebuildIndex crashed with
+  // "Cannot read properties of undefined (reading 'endsWith')" on every
+  // reopen once any media file existed. list() now uses values() and
+  // rebuildIndex skips non-string names defensively.
+  it('reopen survives backend list() entries with undefined names (Chrome OPFS iterator)', async () => {
+    class NamelessEntriesBackend extends MemoryMediaBackend {
+      override async list(): Promise<string[]> {
+        const names = await super.list();
+        return [undefined as unknown as string, ...names];
+      }
+    }
+    const backend = new NamelessEntriesBackend();
+    const writer = await MediaStore.open({ masterKey: MASTER_KEY, backend });
+    const { hashHex } = await writer.put(new Uint8Array([1, 2, 3, 4]));
+    writer.close();
+
+    // Before the fix this open threw inside rebuildIndex.
+    const reopened = await MediaStore.open({ masterKey: MASTER_KEY, backend });
+    expect(reopened.totalStoredBytes()).toBeGreaterThan(0);
+    await expect(reopened.listHashes()).resolves.toContain(hashHex);
+    await expect(reopened.get(hashHex)).resolves.toEqual(new Uint8Array([1, 2, 3, 4]));
+    reopened.close();
+  });
+
   it('exposes a revocable object URL where the platform supports it', async () => {
     const store = await MediaStore.open({ masterKey: MASTER_KEY, backend: new MemoryMediaBackend() });
     const { hashHex } = await store.put(new Uint8Array([7, 7, 7]));

@@ -88,6 +88,34 @@ export function normalizedBarHeights(peaks: readonly number[], barCount: number)
   return buckets.map((v) => Math.round(18 + 82 * (v / max)));
 }
 
+/** Call duration as `MM:SS` (e.g. `01:42`); minutes grow past 59 naturally. */
+export function formatCallDurationSec(durationSec: number): string {
+  const total = Math.max(0, Math.trunc(durationSec));
+  const m = String(Math.floor(total / 60)).padStart(2, '0');
+  const s = String(total % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+/** One-line chat pill / preview label for a call event (Bug 4). */
+export function callEventLabel(input: {
+  mediaType: 'voice' | 'video';
+  direction: 'outgoing' | 'incoming';
+  outcome: 'completed' | 'missed' | 'declined' | 'failed';
+  durationSec: number;
+}): string {
+  const kind = input.mediaType === 'video' ? 'Video' : 'Voice';
+  switch (input.outcome) {
+    case 'completed':
+      return `${kind} call • ${formatCallDurationSec(input.durationSec)}`;
+    case 'missed':
+      return `Missed ${kind.toLowerCase()} call`;
+    case 'declined':
+      return input.direction === 'incoming' ? `Declined ${kind.toLowerCase()} call` : `${kind} call declined`;
+    case 'failed':
+      return `${kind} call failed`;
+  }
+}
+
 /** Compact one-line preview of a message for reply quotes / bars. */
 export function messagePreviewText(msg: { kind: string; text?: string; filename?: string }): string {
   switch (msg.kind) {

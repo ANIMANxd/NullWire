@@ -16,11 +16,14 @@
 
 import { hexToBytes } from '../crypto/bytes';
 import type {
+  CallLogRecord,
   ContactRecord,
   ConversationRecord,
   MessageRecord,
   OutboxRecord,
 } from '../storage/db';
+
+export type { CallLogRecord };
 import type {
   DeviceCertificate,
   DeviceDirectoryView,
@@ -44,6 +47,8 @@ export interface VaultPort {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
   removeEventListener?(type: 'message', listener: (event: { data: unknown }) => void): void;
+  /** Real Workers: termination releases Web Locks + OPFS handles promptly. */
+  terminate?(): void;
 }
 
 export interface VaultInitResult {
@@ -133,6 +138,45 @@ export class VaultClient {
       pending.reject(new Error('vault client: closed'));
     }
     this.pending.clear();
+    try {
+      // Terminate the real worker so its Web Lock + OPFS sync access
+      // handles are released immediately (Bug 1: a lingering worker made
+      // every reload race its own previous incarnation).
+      this.port.terminate?.();
+    } catch {
+      // already gone
+    }
+  }
+
+  /**
+   * Graceful close: ask the host to close the DB (releasing the vault
+   * lock), bounded so a hung worker cannot block pagehide/retry paths,
+   * then terminate. Safe to call repeatedly.
+   */
+  async shutdown(): Promise<void> {
+    if (this.closed) return;
+    try {
+      await Promise.race([
+        this.call('close', {}).catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 700)),
+      ]);
+    } catch {
+      // proceed to terminate regardless
+    }
+    this.close();
+  }
+
+  /** Wipe the local vault (Bug 1 escape hatch). Host-side; see VaultHost. */
+  resetVault(): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('resetVault', {});
+  }
+
+  putCallLog(input: CallLogRecord): Promise<CallLogRecord> {
+    return this.call<CallLogRecord>('putCallLog', input);
+  }
+
+  listCallLogs(limit = 100): Promise<CallLogRecord[]> {
+    return this.call<CallLogRecord[]>('listCallLogs', { limit });
   }
 
   // --- typed convenience surface --------------------------------------------------

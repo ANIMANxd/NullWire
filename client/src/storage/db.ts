@@ -30,7 +30,18 @@ import type { DeviceCertificate, DeviceRevocation } from '../crypto/deviceLink';
 import type { SignedGroupMetadata } from '../crypto/group';
 import { memzero } from '../crypto/kdf';
 import { initSodium } from '../crypto/sodium';
-import { IdbBackend, MemoryBackend, SqliteOpfsBackend, type RawBackend, type RawRecord } from './backend';
+import {
+  IdbBackend,
+  IdbBackendPinStore,
+  MemoryBackend,
+  SqliteOpfsBackend,
+  isTransientBackendError,
+  type BackendPinStore,
+  type RawBackend,
+  type RawRecord,
+} from './backend';
+
+export { isTransientBackendError };
 
 export const VAULT_DB_NAME = 'nullwire-vault';
 export const VAULT_LOCK_NAME = 'nullwire-vault-lock';
@@ -45,6 +56,7 @@ export const VAULT_TABLES = [
   'messages',
   'outbox',
   'sync_state',
+  'call_logs',
 ] as const;
 
 /** Domain DDL (executed by the SQLite backend; idempotent). */
@@ -105,14 +117,29 @@ CREATE TABLE IF NOT EXISTS sync_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
   updated_at INTEGER NOT NULL
-);`;
+);
+CREATE TABLE IF NOT EXISTS call_logs (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  ciphertext_payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_call_logs_conversation_created
+  ON call_logs (conversation_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_call_logs_created
+  ON call_logs (created_at DESC, id DESC);`;
 
 interface Migration {
   version: number;
   name: string;
 }
 
-const MIGRATIONS: readonly Migration[] = [{ version: 1, name: 'core-schema' }];
+const MIGRATIONS: readonly Migration[] = [
+  { version: 1, name: 'core-schema' },
+  // Bug 4: encrypted call logs. Idempotent on every reopen (existing
+  // vaults gain the row + table/store without touching other data).
+  { version: 2, name: 'call-logs' },
+];
 
 const ROW_AD_PREFIX = 'NullWire-v1-Row:';
 const VAULT_MAGIC = 'NullWireVaultV1';
@@ -128,6 +155,16 @@ export class VaultUnlockError extends Error {
   constructor(message = 'vault: unable to unlock with the provided master key') {
     super(message);
     this.name = 'VaultUnlockError';
+  }
+}
+
+/** The pinned OPFS/SQLite backend stayed busy across all open retries
+ *  (previous worker still holding sync access handles). The UI maps this
+ *  to the actionable `ERR_OPFS_HANDLE` diagnostic (Bug 1). */
+export class BackendBusyError extends Error {
+  constructor(message = 'vault: backend busy — OPFS access handle unavailable') {
+    super(message);
+    this.name = 'BackendBusyError';
   }
 }
 
@@ -149,6 +186,10 @@ export interface VaultDatabaseOptions {
   backend?: RawBackend;
   lockManager?: LockManagerLike | null;
   now?: () => number;
+  /** Backend-pin persistence seam (tests); defaults to the IDB pin store. */
+  backendPinStore?: BackendPinStore;
+  /** Open-retry backoff in ms (tests may shrink it); default 200ms x8. */
+  retryDelayMs?: number;
 }
 
 // --- record types ---------------------------------------------------------------
@@ -236,6 +277,25 @@ export interface OutboxRecord {
   nextAttemptAt: number | null;
 }
 
+// --- call logs (Bug 4: encrypted at rest like message payloads) ----------------
+
+export type CallMediaType = 'voice' | 'video';
+export type CallDirection = 'outgoing' | 'incoming';
+export type CallOutcome = 'completed' | 'missed' | 'declined' | 'failed';
+
+export interface CallLogInput {
+  id: string;
+  conversationId: string;
+  peerUserId: string;
+  mediaType: CallMediaType;
+  direction: CallDirection;
+  outcome: CallOutcome;
+  durationSec: number;
+  createdAt: number;
+}
+
+export type CallLogRecord = CallLogInput;
+
 // --- multi-device / group extension (Prompt 09, sealed inside identity_state) ---
 
 export interface StoredUserIdentity {
@@ -292,23 +352,65 @@ function hasIndexedDb(): boolean {
  * in-memory. Exported for tests/diagnostics; `kind` is surfaced by
  * {@link VaultDatabase.backendKind}.
  */
-export async function resolveBackend(explicit?: RawBackend): Promise<RawBackend> {
+async function trySqliteOpfsBackend(): Promise<SqliteOpfsBackend> {
+  const backend = new SqliteOpfsBackend();
+  try {
+    await backend.init(VAULT_TABLES, SCHEMA_SQL);
+    return backend;
+  } catch (error) {
+    // Release any partially-acquired sync access handles before the
+    // caller decides (retry vs. fallback) — leaking them poisoned the
+    // next attempt within the same worker (Bug 1 root cause).
+    await backend.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function resolveBackend(
+  explicit?: RawBackend,
+  options: { pinStore?: BackendPinStore } = {},
+): Promise<RawBackend> {
   if (explicit !== undefined) {
     return explicit;
   }
+  const pinStore: BackendPinStore = options.pinStore ?? new IdbBackendPinStore();
+  const pin = hasIndexedDb() ? await pinStore.get().catch(() => null) : null;
   const inWorker = typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !== 'undefined'
     || typeof (globalThis as { DedicatedWorkerGlobalScope?: unknown }).DedicatedWorkerGlobalScope !== 'undefined';
-  if (hasOpfs() && inWorker) {
+  const canTrySqlite = hasOpfs() && inWorker;
+
+  if (pin === 'indexeddb') {
+    // Pinned at first open: never re-attempt OPFS (the vault lives in IDB).
+    return new IdbBackend(VAULT_DB_NAME);
+  }
+  if (pin === 'sqlite-opfs') {
+    // Pinned: the vault lives in OPFS. Transient busy errors propagate to
+    // VaultDatabase.open's retry loop; a permanent failure fails LOUDLY
+    // instead of silently opening a different, empty IDB vault.
+    if (!canTrySqlite) {
+      throw new BackendBusyError('vault: backend busy — pinned OPFS backend unavailable in this context');
+    }
+    return trySqliteOpfsBackend();
+  }
+
+  // First ever open on this origin: decide once, then pin the choice.
+  if (canTrySqlite) {
     try {
-      const backend = new SqliteOpfsBackend();
-      await backend.init(VAULT_TABLES, SCHEMA_SQL);
+      const backend = await trySqliteOpfsBackend();
+      await pinStore.set('sqlite-opfs');
       return backend;
-    } catch {
-      // Fall through to IndexedDB — SAHPool unavailable (private mode,
-      // older Safari, load failure). Never tries COOP/COEP-dependent VFS.
+    } catch (error) {
+      if (isTransientBackendError(error)) {
+        // Previous worker still releasing handles: let VaultDatabase.open
+        // retry (bounded) instead of flipping to the IDB backend.
+        throw error;
+      }
+      // Permanent SAHPool unavailability (private mode, older Safari):
+      // fall through to IndexedDB and pin that choice (Bug 1 fix 3).
     }
   }
   if (hasIndexedDb()) {
+    await pinStore.set('indexeddb');
     return new IdbBackend(VAULT_DB_NAME);
   }
   return new MemoryBackend();
@@ -346,21 +448,39 @@ export class VaultDatabase {
    * with {@link VaultUnlockError}.
    */
   static async open(options: VaultDatabaseOptions): Promise<VaultDatabase> {
-    // Retry briefly when another instance (usually the previous page's
-    // still-terminating worker after a reload) momentarily holds the
-    // vault lock / OPFS access handle. A genuinely open second tab
-    // still fails cleanly with VaultLockError after the retries.
+    // Retry briefly (8 attempts x ~200ms ≈ 1.5s) when another instance
+    // (usually the previous page's still-terminating worker after a
+    // reload) momentarily holds the vault lock / OPFS access handle.
+    // A genuinely open second tab still fails cleanly with VaultLockError
+    // after the retries (Bug 1 fix 1). Crucially, any backend opened by a
+    // failed attempt is CLOSED before the next attempt: the previous
+    // loop leaked SAHPool sync access handles, so every retry collided
+    // with its own leaked handle and silently flipped to IndexedDB.
+    const attempts = 8;
+    const retryDelayMs = options.retryDelayMs ?? 200;
     let lastError: unknown = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      let backend: RawBackend | undefined;
       try {
-        const backend = await resolveBackend(options.backend);
+        backend = await resolveBackend(options.backend, {
+          ...(options.backendPinStore !== undefined ? { pinStore: options.backendPinStore } : {}),
+        });
         const db = new VaultDatabase(options, backend);
         await db.initialize();
         return db;
       } catch (error) {
         lastError = error;
-        if (!(error instanceof VaultLockError) || attempt === 4) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        if (backend !== undefined) {
+          await backend.close().catch(() => undefined);
+        }
+        const retryable = error instanceof VaultLockError || isTransientBackendError(error);
+        if (!retryable) throw error;
+        if (attempt === attempts - 1) {
+          throw error instanceof VaultLockError ? error : new BackendBusyError();
+        }
+        if (retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        }
       }
     }
     throw lastError;
@@ -369,7 +489,13 @@ export class VaultDatabase {
   private async initialize(): Promise<void> {
     const init = async (): Promise<void> => {
       await this.backend.init(VAULT_TABLES, SCHEMA_SQL);
-      await this.runMigrations();
+      try {
+        await this.runMigrations();
+      } catch (error) {
+        // Stable, secret-free tag so the unlock error screen can show
+        // ERR_MIGRATION instead of a generic failure (Bug 1 fix 4).
+        throw new Error(`vault: migration failed (${error instanceof Error ? error.name : 'error'})`);
+      }
       await this.verifyOrInitialize();
     };
     if (this.lockManager === null) {
@@ -955,6 +1081,75 @@ export class VaultDatabase {
       await this.backend.delete('messages', id);
     }
     return existed;
+  }
+
+  // --- call logs (Bug 4) ---------------------------------------------------------------
+
+  async putCallLog(input: CallLogInput): Promise<CallLogRecord> {
+    const payloadEnc = await this.encryptJson('call_logs', input.id, {
+      peerUserId: input.peerUserId,
+      mediaType: input.mediaType,
+      direction: input.direction,
+      outcome: input.outcome,
+      durationSec: input.durationSec,
+    });
+    await this.backend.put('call_logs', input.id, {
+      id: input.id,
+      conversation_id: input.conversationId,
+      created_at: input.createdAt,
+      ciphertext_payload: payloadEnc,
+    });
+    return { ...input };
+  }
+
+  private async callLogFromRow(row: RawRecord): Promise<CallLogRecord> {
+    const id = String(row['id']);
+    const payload = await this.decryptJson<{
+      peerUserId?: unknown;
+      mediaType?: unknown;
+      direction?: unknown;
+      outcome?: unknown;
+      durationSec?: unknown;
+    }>('call_logs', id, String(row['ciphertext_payload']));
+    const mediaType = payload.mediaType === 'video' ? 'video' : 'voice';
+    const direction = payload.direction === 'incoming' ? 'incoming' : 'outgoing';
+    const outcome =
+      payload.outcome === 'missed' || payload.outcome === 'declined' || payload.outcome === 'failed' || payload.outcome === 'completed'
+        ? payload.outcome
+        : 'failed';
+    const durationSec =
+      typeof payload.durationSec === 'number' && Number.isFinite(payload.durationSec) && payload.durationSec >= 0
+        ? Math.trunc(payload.durationSec)
+        : 0;
+    return {
+      id,
+      conversationId: String(row['conversation_id']),
+      peerUserId: typeof payload.peerUserId === 'string' ? payload.peerUserId : '',
+      mediaType,
+      direction,
+      outcome,
+      durationSec,
+      createdAt: row['created_at'] as number,
+    };
+  }
+
+  /** Recent call logs, newest first (bounded; call logs are small). */
+  async listCallLogs(limit = 100): Promise<CallLogRecord[]> {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new Error('vault: invalid page limit');
+    }
+    const capped = Math.min(limit, 500);
+    const rows = (await this.backend.scan('call_logs')).map((entry) => entry.record);
+    rows.sort((a, b) => {
+      const byTime = (b['created_at'] as number) - (a['created_at'] as number);
+      if (byTime !== 0) return byTime;
+      return compareBytes(utf8Encode(String(b['id'])), utf8Encode(String(a['id'])));
+    });
+    const out: CallLogRecord[] = [];
+    for (const row of rows.slice(0, capped)) {
+      out.push(await this.callLogFromRow(row));
+    }
+    return out;
   }
 
   // --- outbox -------------------------------------------------------------------------------------

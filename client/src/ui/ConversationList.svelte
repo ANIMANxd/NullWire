@@ -28,7 +28,7 @@
   );
 </script>
 
-<div class="relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden bg-surface text-on-surface md:bg-surface-sidebar">
+<div class="relative flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden bg-surface text-on-surface md:bg-surface-sidebar">
   <!-- Top app bar (56px) + safe area: compact so nothing overlaps in 300px -->
   <header class="shrink-0 border-b border-outline bg-surface px-md md:border-outline-desktop md:bg-surface-sidebar" style="padding-top: env(safe-area-inset-top)">
     <div class="flex h-14 items-center justify-between gap-1.5">
@@ -183,7 +183,7 @@
     type="button"
     aria-label="Add friend to start a conversation"
     onclick={onAddFriend}
-    class="absolute right-4 bottom-20 z-30 inline-flex h-14 w-14 items-center justify-center rounded-full bg-primary text-on-primary transition-transform duration-state-change ease-state-change hover:opacity-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-95 md:hidden"
+    class="absolute right-4 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-30 inline-flex h-14 w-14 items-center justify-center rounded-full bg-primary text-on-primary transition-transform duration-state-change ease-state-change hover:opacity-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-95 md:hidden"
   >
     <Icon name="compose" size={24} />
   </button>

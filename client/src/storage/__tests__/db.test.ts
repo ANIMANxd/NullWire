@@ -102,10 +102,10 @@ describe('VaultDatabase CRUD', () => {
   it('migrations are applied once and idempotent across reopens', async () => {
     const backend = new MemoryBackend();
     const db1 = await openDb(backend);
-    expect(await db1.appliedMigrations()).toEqual([1]);
+    expect(await db1.appliedMigrations()).toEqual([1, 2]);
     await db1.close();
     const db2 = await openDb(backend);
-    expect(await db2.appliedMigrations()).toEqual([1]);
+    expect(await db2.appliedMigrations()).toEqual([1, 2]);
     await db2.close();
   });
 });
@@ -297,5 +297,114 @@ describe('single-tab lock coordination', () => {
     const db = await VaultDatabase.open({ masterKey: MASTER_KEY, backend, lockManager: flaky });
     expect(calls).toBeGreaterThan(2);
     await db.close();
+  });
+
+  // Bug 1 regressions: a failed open attempt must CLOSE its backend so
+  // OPFS sync access handles are not leaked into the next attempt (the
+  // leak poisoned retries and flipped the app to an empty IDB vault).
+  it('closes the backend between lock-contention retries', async () => {
+    class CountingBackend extends MemoryBackend {
+      closeCalls = 0;
+      override async close(): Promise<void> {
+        this.closeCalls += 1;
+        await super.close();
+      }
+    }
+    const backend = new CountingBackend();
+    const inner = new FakeLockManager();
+    let calls = 0;
+    const flaky: LockManagerLike = {
+      request(name, options, callback) {
+        calls += 1;
+        if (calls <= 1) return callback(null);
+        return inner.request(name, options, callback);
+      },
+    };
+    const db = await VaultDatabase.open({ masterKey: MASTER_KEY, backend, lockManager: flaky, retryDelayMs: 1 });
+    expect(calls).toBeGreaterThan(1);
+    expect(backend.closeCalls).toBeGreaterThanOrEqual(1);
+    await db.close();
+  });
+
+  // Bug 1 regressions: transient OPFS-busy init failures (previous
+  // worker still holding sync access handles during reload) retry
+  // instead of failing the unlock.
+  it('retries transient NoModificationAllowedError backend init failures', async () => {
+    class FlakyBackend extends MemoryBackend {
+      initCalls = 0;
+      override async init(tables: readonly string[]): Promise<void> {
+        this.initCalls += 1;
+        if (this.initCalls <= 2) {
+          throw new DOMException('The operation is not allowed for objects of this type', 'NoModificationAllowedError');
+        }
+        await super.init(tables);
+      }
+    }
+    const backend = new FlakyBackend();
+    const db = await VaultDatabase.open({ masterKey: MASTER_KEY, backend, lockManager: null, retryDelayMs: 1 });
+    expect(backend.initCalls).toBeGreaterThanOrEqual(3);
+    await db.upsertContact({ peerUserId: 'u1', displayName: 'After Retry' });
+    await db.close();
+
+    const reopened = await openDb(backend);
+    expect((await reopened.getContact('u1'))?.displayName).toBe('After Retry');
+    await reopened.close();
+  });
+
+  it('does not retry permanent unlock failures (wrong master key)', async () => {
+    const backend = new MemoryBackend();
+    const db = await openDb(backend);
+    await db.close();
+    await expect(
+      VaultDatabase.open({ masterKey: WRONG_KEY, backend, lockManager: null, retryDelayMs: 1 }),
+    ).rejects.toThrowError(VaultUnlockError);
+  });
+});
+
+describe('call logs (Bug 4)', () => {
+  it('round-trips encrypted call logs across reopen; migration v2 is idempotent', async () => {
+    const backend = new MemoryBackend();
+    const db = await openDb(backend);
+    await db.putCallLog({
+      id: 'call-1',
+      conversationId: 'peer-conv',
+      peerUserId: 'peer-user-canary',
+      mediaType: 'video',
+      direction: 'outgoing',
+      outcome: 'completed',
+      durationSec: 102,
+      createdAt: 1_700_000_000_000,
+    });
+    await db.putCallLog({
+      id: 'call-2',
+      conversationId: 'peer-conv',
+      peerUserId: 'peer-user-canary',
+      mediaType: 'voice',
+      direction: 'incoming',
+      outcome: 'missed',
+      durationSec: 0,
+      createdAt: 1_700_000_100_000,
+    });
+    const dump = await backend.rawDump();
+    expect(dump).not.toContain('peer-user-canary');
+    expect(dump).not.toContain('completed');
+    expect(dump).toContain('call-logs'); // migration v2 row (name is non-sensitive)
+    await db.close();
+
+    const reopened = await openDb(backend);
+    const logs = await reopened.listCallLogs();
+    expect(logs.map((l) => l.id)).toEqual(['call-2', 'call-1']); // newest first
+    expect(logs[1]).toMatchObject({
+      peerUserId: 'peer-user-canary',
+      mediaType: 'video',
+      direction: 'outgoing',
+      outcome: 'completed',
+      durationSec: 102,
+    });
+    // Reopen again: applying migrations a second time is a no-op.
+    await reopened.close();
+    const third = await openDb(backend);
+    expect(await third.listCallLogs()).toHaveLength(2);
+    await third.close();
   });
 });

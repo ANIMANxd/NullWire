@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  callEventLabel,
   formatBubbleTime,
   formatBytes,
+  formatCallDurationSec,
   formatChatTime,
   formatDurationMs,
   formatMessageDayDivider,
@@ -79,6 +81,17 @@ describe('chat formatting helpers', () => {
     expect(messagePreviewText({ kind: 'voice' })).toBe('Voice note');
     expect(messagePreviewText({ kind: 'file', filename: 'a.pdf' })).toBe('a.pdf');
     expect(messagePreviewText({ kind: 'file' })).toBe('File');
+  });
+
+  it('call labels: MM:SS duration + outcome pills', () => {
+    expect(formatCallDurationSec(0)).toBe('00:00');
+    expect(formatCallDurationSec(102)).toBe('01:42');
+    expect(formatCallDurationSec(3661)).toBe('61:01');
+    expect(callEventLabel({ mediaType: 'video', direction: 'outgoing', outcome: 'completed', durationSec: 102 })).toBe('Video call • 01:42');
+    expect(callEventLabel({ mediaType: 'voice', direction: 'incoming', outcome: 'missed', durationSec: 0 })).toBe('Missed voice call');
+    expect(callEventLabel({ mediaType: 'video', direction: 'incoming', outcome: 'declined', durationSec: 0 })).toBe('Declined video call');
+    expect(callEventLabel({ mediaType: 'voice', direction: 'outgoing', outcome: 'declined', durationSec: 0 })).toBe('Voice call declined');
+    expect(callEventLabel({ mediaType: 'voice', direction: 'outgoing', outcome: 'failed', durationSec: 0 })).toBe('Voice call failed');
   });
 
   it('payloadText extracts {text} and plain strings', () => {

@@ -14,7 +14,7 @@
  */
 
 import { bytesToHex, hexToBytes } from '../crypto/bytes';
-import { payloadText } from '../ui/format';
+import { callEventLabel, payloadText } from '../ui/format';
 import { BackupSyncEngine } from '../backup/syncEngine';
 import { GoogleDriveAdapter, GOOGLE_DRIVE_CLIENT_ID } from '../backup/googleDriveAdapter';
 import { LocalVaultAdapter } from '../backup/localVaultAdapter';
@@ -24,10 +24,13 @@ import { MessagingService, SMALL_MEDIA_MAX_BYTES, type SendMediaResult } from '.
 import { encodeContactCard, parseContactCard, type ContactCard } from './contactCard';
 import { INVITE_TOKEN_RE, WsClient, normalizeWsUrl, type ConnectionState, type WsSocketLike } from '../transport/wsClient';
 import {
+  VAPID_PUBLIC_KEY,
   currentPushSubscriptionPayload,
   disablePushNotifications,
   enablePushNotifications,
+  fetchPushConfig,
   getPushUiState,
+  showTestNotification,
   type PushUiState,
 } from '../transport/pushSubscription';
 import { createVaultWorker, type VaultClient } from '../workers/vaultClient';
@@ -95,6 +98,11 @@ export interface UiMessage {
   sizeBytes?: number;
   /** Quoted message id (inside the encrypted payload), when this is a reply. */
   replyToId?: string;
+  // Call-event fields (Bug 4), populated for kind 'call' pills.
+  callMediaType?: 'voice' | 'video';
+  callDirection?: 'outgoing' | 'incoming';
+  callOutcome?: 'completed' | 'missed' | 'declined' | 'failed';
+  callDurationSec?: number;
   transferId?: string;
   transferState?: TransferState | string;
   /** ObjectURL for the just-picked local file, revoked once stored media loads. */
@@ -112,6 +120,33 @@ export interface ChatStoreOptions {
   mediaClient?: MediaImageProcessor;
   peerConnectionFactory?: () => PeerConnectionLike;
   callPeerConnectionFactory?: (iceServers: RTCIceServer[]) => CallPeerConnectionLike;
+}
+
+export interface UiCallLog {
+  id: string;
+  conversationId: string;
+  peerUserId: string;
+  title: string;
+  mediaType: 'voice' | 'video';
+  direction: 'outgoing' | 'incoming';
+  outcome: 'completed' | 'missed' | 'declined' | 'failed';
+  durationSec: number;
+  createdAt: number;
+}
+
+/** Map a finished CallManager snapshot to a persisted call outcome (Bug 4). */
+export function mapCallOutcome(snap: {
+  direction: 'out' | 'in';
+  endReason: string | null;
+  startedAt: number | null;
+}): 'completed' | 'missed' | 'declined' | 'failed' {
+  const reason = snap.endReason ?? '';
+  if (reason === 'declined') return 'declined';
+  if (reason === 'missed') return 'missed';
+  if (reason === 'timeout') return snap.direction === 'in' ? 'missed' : 'failed';
+  if (reason === 'failed' || reason === 'busy' || reason === 'error') return 'failed';
+  // hangup / remote / unknown: completed only if the call ever connected.
+  return snap.startedAt !== null ? 'completed' : 'failed';
 }
 
 export interface VoiceNoteInfo {
@@ -167,6 +202,13 @@ function toUiMessage(record: MessageRecord, own: OwnMessageContext): UiMessage {
     filename: str(p['filename']),
     sizeBytes: num(p['sizeBytes']),
     replyToId: str(p['replyToId']),
+    callMediaType: str(p['callMediaType']) === 'video' ? 'video' : str(p['callMediaType']) === 'voice' ? 'voice' : undefined,
+    callDirection: str(p['callDirection']) === 'incoming' ? 'incoming' : str(p['callDirection']) === 'outgoing' ? 'outgoing' : undefined,
+    callOutcome:
+      str(p['callOutcome']) === 'completed' || str(p['callOutcome']) === 'missed' || str(p['callOutcome']) === 'declined' || str(p['callOutcome']) === 'failed'
+        ? (str(p['callOutcome']) as 'completed' | 'missed' | 'declined' | 'failed')
+        : undefined,
+    callDurationSec: num(p['callDurationSec']),
     transferId: str(p['transferId']),
     transferState: str(p['state']),
   };
@@ -186,9 +228,21 @@ function transferDbStatus(state: TransferState): string {
   }
 }
 
+/** Map a vault-boot failure message to a safe diagnostic code (Bug 1).
+ *  Codes only — never key material, ids, or storage contents. */
+export function vaultErrorCodeFor(message: string): string {
+  if (/already open in another tab/i.test(message)) return 'ERR_LOCK_BUSY';
+  if (/backend busy|access handle|NoModificationAllowed|OPFS/i.test(message)) return 'ERR_OPFS_HANDLE';
+  if (/migration/i.test(message)) return 'ERR_MIGRATION';
+  if (/unable to unlock|passwordless unlock failed|master key/i.test(message)) return 'ERR_KEY_MISMATCH';
+  return 'ERR_VAULT_OPEN';
+}
+
 export class ChatStore {
   phase = $state<AppPhase>('loading');
   errorMessage = $state<string | null>(null);
+  /** Diagnostic code for the unlock error card (Bug 1), e.g. ERR_LOCK_BUSY. */
+  vaultErrorCode = $state<string | null>(null);
   theme = $state<Theme>('dark');
 
   own = $state<PublicIdentityBundle | null>(null);
@@ -245,6 +299,12 @@ export class ChatStore {
   /** Live large-file transfer snapshots by transferId (Prompt 06). */
   transfers = $state<Record<string, TransferSnapshot>>({});
 
+  /** Photo open in the top-level lightbox (Bug 3), or null. */
+  lightboxMessage = $state<UiMessage | null>(null);
+
+  /** Encrypted call history for the Calls tab (Bug 4), newest first. */
+  callLogs = $state<UiCallLog[]>([]);
+
   /** Current/last call snapshot for the CallOverlay (Prompt 07). */
   call = $state<CallSnapshot | null>(null);
   localStream = $state<MediaStream | null>(null);
@@ -260,6 +320,7 @@ export class ChatStore {
   private callManager: CallManager | null = null;
   private lastTs = 0;
   private booted = false;
+  private recordedCallIds = new Set<string>();
 
   constructor(options: ChatStoreOptions = {}) {
     this.options = options;
@@ -380,8 +441,10 @@ export class ChatStore {
         socketFactory: this.options.socketFactory,
         listenWakeEvents: this.options.listenWakeEvents ?? true,
         // Re-register the current push subscription on every AUTH_OK
-        // (RAM-only server-side; never prompts for permission).
-        getPushSubscription: () => currentPushSubscriptionPayload(),
+        // (RAM-only server-side; never prompts for permission). The key
+        // comes from the relay's /api/push-config (Bug 5) whenever
+        // permission is already granted.
+        getPushSubscription: () => this.pushPayloadForRelay(),
       });
       this.wireTransport();
       this.messaging = new MessagingService(this.vault, this.transport);
@@ -442,6 +505,7 @@ export class ChatStore {
           onChange: (snap) => {
             const title = this.conversations.find((c) => c.peerDeviceIdHex === snap.peerHex)?.title;
             this.call = title !== undefined ? { ...snap, peerName: title } : snap;
+            this.handleCallSnapshot(snap);
           },
           onLocalStream: (stream) => {
             this.localStream = stream as unknown as MediaStream | null;
@@ -453,6 +517,7 @@ export class ChatStore {
       });
 
       await this.refreshConversations();
+      await this.refreshCallLogs();
       await this.refreshDeviceState();
       await this.completeDriveAuthIfPending().catch(() => undefined);
       void this.loadBackupSettings();
@@ -468,11 +533,65 @@ export class ChatStore {
       }
     } catch (e) {
       this.phase = 'error';
+      const message = e instanceof Error ? e.message : 'vault: unable to unlock';
+      this.vaultErrorCode = vaultErrorCodeFor(message);
       this.errorMessage =
-        e instanceof Error && /already open in another tab/i.test(e.message)
-          ? 'NullWire is already open in another tab or window on this device. Close the other one, then reload this page.'
-          : 'Could not unlock the local vault. Reload to try again.';
+        this.vaultErrorCode === 'ERR_LOCK_BUSY'
+          ? 'NullWire is already open in another tab or window on this device. Close the other one, then tap Retry Unlock.'
+          : 'Could not unlock the local vault. Tap Retry Unlock — your chats are still stored encrypted on this device.';
     }
+  }
+
+  /**
+   * Retry boot with a FRESH vault worker (Bug 1): the failed worker may
+   * hold poisoned SAHPool state/handles, so it is shut down (releasing
+   * the lock + DB) and replaced rather than re-asked.
+   */
+  async retryBoot(): Promise<void> {
+    const old = this.vault;
+    this.vault = null;
+    this.booted = false;
+    this.errorMessage = null;
+    this.vaultErrorCode = null;
+    this.phase = 'loading';
+    if (old !== null && typeof old.shutdown === 'function') {
+      await old.shutdown().catch(() => undefined);
+    }
+    await this.boot();
+  }
+
+  /**
+   * Reset the local vault (Bug 1 escape hatch, behind UI confirmation):
+   * wipes wrapped keys + all local databases/media via the worker (or a
+   * fresh worker when the current one never opened), then boots fresh.
+   * WARNING for callers: this erases local chats on this device.
+   */
+  async resetLocalVault(): Promise<void> {
+    const old = this.vault;
+    this.booted = false;
+    this.errorMessage = null;
+    this.vaultErrorCode = null;
+    this.phase = 'loading';
+    if (old !== null && typeof old.resetVault === 'function') {
+      await old.resetVault().catch(() => undefined);
+      await old.shutdown().catch(() => undefined);
+    }
+    this.vault = null;
+    this.own = null;
+    this.displayName = '';
+    this.conversations = [];
+    this.contacts = [];
+    this.messages = [];
+    this.activeConversationId = null;
+    this.ownUserIdHex = null;
+    this.ownDevices = [];
+    this.deviceDirectory = null;
+    this.groups = [];
+    this.callLogs = [];
+    this.call = null;
+    this.lightboxMessage = null;
+    this.recordedCallIds.clear();
+    await this.boot();
   }
 
   private wireTransport(): void {
@@ -613,12 +732,55 @@ export class ChatStore {
     void this.vault?.setSyncWatermark('theme', theme).catch(() => undefined);
   }
 
+  private pushKeyCache: { key: string; at: number } | null = null;
+
+  /**
+   * Resolve the VAPID public key: the relay's /api/push-config is the
+   * source of truth when reachable (Bug 5); the build-time env key is
+   * only a fallback for an unreachable relay (local dev). Cached 60s so
+   * the click-path enable does not stall on a fetch.
+   */
+  private async resolvePushVapidKey(timeoutMs = 3_000): Promise<string> {
+    const cached = this.pushKeyCache;
+    if (cached !== null && Date.now() - cached.at < 60_000) return cached.key;
+    const config = await fetchPushConfig(this.serverUrl, undefined, timeoutMs).catch(() => null);
+    const key = config !== null ? config.vapidPublicKey : VAPID_PUBLIC_KEY;
+    this.pushKeyCache = { key, at: Date.now() };
+    return key;
+  }
+
+  /** AUTH_OK re-registration payload (only when permission already granted). */
+  private async pushPayloadForRelay() {
+    const permission = (globalThis as { Notification?: { permission: string } }).Notification?.permission;
+    if (permission !== 'granted') return null;
+    const key = await this.resolvePushVapidKey(900);
+    if (key.length === 0) return null;
+    return currentPushSubscriptionPayload(undefined, key);
+  }
+
   /** Re-read the browser push state for Settings. Never prompts. */
   async refreshPushState(): Promise<void> {
     try {
-      this.pushState = await getPushUiState();
+      const key = await this.resolvePushVapidKey();
+      this.pushState = await getPushUiState(undefined, key);
     } catch {
       this.pushState = 'unsupported';
+    }
+  }
+
+  /** Local SW test notification so users can verify push in seconds (Bug 5). */
+  async sendTestPush(): Promise<void> {
+    if (this.pushBusy) return;
+    this.pushBusy = true;
+    this.pushMessage = null;
+    try {
+      const ok = await showTestNotification();
+      this.pushMessage = ok
+        ? 'Test notification sent — check your notifications.'
+        : 'Could not send a test notification. Check Push Status above.';
+      await this.refreshPushState();
+    } finally {
+      this.pushBusy = false;
     }
   }
 
@@ -633,7 +795,11 @@ export class ChatStore {
     this.pushBusy = true;
     this.pushMessage = null;
     try {
-      await enablePushNotifications();
+      // Key from the relay config cache when available (Settings refresh
+      // populated it); a short bounded fetch only on a cold cache.
+      const key = this.pushKeyCache?.key ?? (await this.resolvePushVapidKey(1_500));
+      await enablePushNotifications(undefined, key);
+      this.pushKeyCache = { key, at: Date.now() };
       this.pushState = 'on';
       // Register with the relay right away when connected; when offline
       // the transport re-registers on the next AUTH_OK instead.
@@ -1706,6 +1872,100 @@ export class ChatStore {
     this.callManager?.setAudioOutput(deviceId);
   }
 
+  // --- call logs (Bug 4) ----------------------------------------------------------
+
+  private handleCallSnapshot(snap: CallSnapshot): void {
+    if (snap.state !== 'ended') return;
+    if (this.recordedCallIds.has(snap.callId)) return;
+    this.recordedCallIds.add(snap.callId);
+    if (this.recordedCallIds.size > 500) this.recordedCallIds.clear();
+    void this.recordCallOutcome(snap);
+  }
+
+  private async recordCallOutcome(snap: CallSnapshot): Promise<void> {
+    const vault = this.vault;
+    if (vault === null) return;
+    const outcome = mapCallOutcome(snap);
+    const mediaType: 'voice' | 'video' = snap.video ? 'video' : 'voice';
+    const direction: 'outgoing' | 'incoming' = snap.direction === 'in' ? 'incoming' : 'outgoing';
+    const durationSec =
+      snap.startedAt !== null && snap.endedAt !== null
+        ? Math.max(0, Math.round((snap.endedAt - snap.startedAt) / 1000))
+        : 0;
+    const createdAt = snap.endedAt ?? Date.now();
+    const conversationId = snap.peerHex;
+    const label = callEventLabel({ mediaType, direction, outcome, durationSec });
+    try {
+      await vault.putCallLog({
+        id: snap.callId,
+        conversationId,
+        peerUserId: snap.peerHex,
+        mediaType,
+        direction,
+        outcome,
+        durationSec,
+        createdAt,
+      });
+    } catch {
+      return; // logging must never break call teardown UX
+    }
+    const messageId = `call-${snap.callId}`;
+    try {
+      await vault.putMessage({
+        id: messageId,
+        conversationId,
+        senderDeviceIdHex: direction === 'outgoing' ? (this.own?.deviceIdHex ?? snap.peerHex) : snap.peerHex,
+        createdAt,
+        status: 'delivered',
+        kind: 'call',
+        payload: {
+          text: label,
+          callMediaType: mediaType,
+          callDirection: direction,
+          callOutcome: outcome,
+          callDurationSec: durationSec,
+        },
+      });
+      await vault.upsertConversation({
+        id: conversationId,
+        kind: 'direct',
+        lastMessagePreview: label,
+        updatedAt: createdAt,
+        lastMessageAt: createdAt,
+      });
+    } catch {
+      // The call log itself is persisted; the chat pill is best-effort.
+    }
+    if (conversationId === this.activeConversationId && !this.messages.some((m) => m.id === messageId)) {
+      await this.appendPersistedMessage(messageId);
+    }
+    await this.refreshCallLogs();
+    await this.refreshConversations();
+  }
+
+  async refreshCallLogs(): Promise<void> {
+    if (this.vault === null) return;
+    const logs = await this.vault.listCallLogs(100).catch(() => []);
+    this.callLogs = logs.map((log) => ({
+      ...log,
+      title:
+        this.conversations.find((c) => c.id === log.conversationId)?.title ??
+        this.contacts.find((c) => c.peerUserId === log.peerUserId)?.displayName ??
+        this.displayNameForUser(log.peerUserId),
+    }));
+  }
+
+  /** Call back a recent caller (Calls tab): open their chat, then call. */
+  async startCallTo(peerHex: string, video: boolean): Promise<void> {
+    await this.selectConversation(peerHex).catch(() => undefined);
+    this.activeConversationId = peerHex;
+    if (video) {
+      await this.startVideoCall();
+    } else {
+      await this.startVoiceCall();
+    }
+  }
+
   async cancelTransfer(transferId: string): Promise<void> {
     await this.fileTransfers?.cancel(transferId);
   }
@@ -1897,12 +2157,34 @@ export class ChatStore {
     this.inspectorOpen = !this.inspectorOpen;
   }
 
-  /** Test/lifecycle helper: stop transport, transfers, and media worker. */
+  /** Open the top-level photo lightbox for a message (Bug 3). */
+  openLightbox(msg: UiMessage): void {
+    this.lightboxMessage = msg;
+  }
+
+  closeLightbox(): void {
+    this.lightboxMessage = null;
+  }
+
+  private closed = false;
+
+  /**
+   * Lifecycle teardown (also wired to pagehide/beforeunload in App):
+   * stop transport/transfers/media AND shut the vault worker down so
+   * its Web Lock + SQLite/OPFS handles release promptly instead of
+   * lingering into the next page load (Bug 1 fix 1). Idempotent.
+   */
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.callManager?.close();
     this.fileTransfers?.close();
     this.transport?.close();
     const media = this.mediaClient as MediaImageProcessor & { close?: () => void };
     media?.close?.();
+    const vault = this.vault;
+    if (vault !== null && typeof vault.shutdown === 'function') {
+      void vault.shutdown().catch(() => undefined);
+    }
   }
 }

@@ -483,7 +483,7 @@
 {/snippet}
 
 <div
-  class="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-surface text-on-surface"
+  class="relative flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-surface text-on-surface"
   role="region"
   aria-label="Encrypted chat"
   tabindex="-1"
@@ -601,13 +601,24 @@
             {/if}
             <div
               id={`msg-${msg.id}`}
-              class="group/msg flex items-center gap-xs [content-visibility:auto] {msg.mine
-                ? 'justify-end'
-                : 'justify-start'} {rowMarginClass(idx)} {highlightedId === msg.id
+              class="group/msg flex items-center gap-xs [content-visibility:auto] {msg.kind === 'call'
+                ? 'justify-center'
+                : msg.mine
+                  ? 'justify-end'
+                  : 'justify-start'} {rowMarginClass(idx)} {highlightedId === msg.id
                 ? 'rounded-md ring-2 ring-primary'
                 : ''}"
             >
-              {#if msg.kind === 'image'}
+              {#if msg.kind === 'call'}
+                <div
+                  class="inline-flex items-center gap-xs rounded-full border border-outline bg-surface-elevated px-md py-xs"
+                  role="status"
+                >
+                  <Icon name={msg.callMediaType === 'video' ? 'video' : 'phone'} size={14} class="shrink-0 text-on-surface-muted" />
+                  <span class="font-label text-label-sm whitespace-nowrap text-on-surface-muted">{msg.text}</span>
+                  <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">{formatBubbleTime(msg.createdAt)}</span>
+                </div>
+              {:else if msg.kind === 'image'}
                 <div
                   class="flex w-72 max-w-[86%] flex-col gap-xs rounded-md p-xs {msg.mine
                     ? `${groupedPrev ? 'rounded-tr-md' : 'rounded-tr-sm'} ${groupedNext ? 'rounded-br-md' : ''} border border-outline-outgoing bg-bubble-outgoing`
@@ -661,7 +672,9 @@
                   </div>
                 </div>
               {/if}
-              {@render replyButton(msg)}
+              {#if msg.kind !== 'call'}
+                {@render replyButton(msg)}
+              {/if}
             </div>
           {/each}
         {/if}

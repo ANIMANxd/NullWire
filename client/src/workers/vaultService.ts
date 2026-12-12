@@ -49,6 +49,10 @@ import { deserializeSessionEncrypted, encryptMessage, decryptMessage, initInitia
 import { x3dhInitiator, x3dhResponder } from '../crypto/x3dh';
 import {
   VaultDatabase,
+  type CallDirection,
+  type CallLogInput,
+  type CallMediaType,
+  type CallOutcome,
   type IdentityExtension,
   type LockManagerLike,
   type MessageInput,
@@ -57,7 +61,7 @@ import {
   type UserDirectoryEntry,
 } from '../storage/db';
 import type { RawBackend } from '../storage/backend';
-import { IdbKeyVaultStore, KeyVault, MemoryKeyVaultStore, type KeyVaultStore, type KeyringHook } from '../storage/keyVault';
+import { IdbKeyVaultStore, KEYVAULT_METADATA_KEYS, KeyVault, MemoryKeyVaultStore, type KeyVaultStore, type KeyringHook } from '../storage/keyVault';
 import { MediaStore, type MediaBlobBackend } from '../storage/mediaStore';
 import { deriveBackupKey, memzero } from '../crypto/kdf';
 import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bip39';
@@ -80,6 +84,20 @@ import {
 export interface VaultServiceOptions {
   mediaBackend?: MediaBlobBackend;
   mediaQuotaBytes?: number;
+}
+
+/** deleteDatabase with blocked/error tolerance (reset must not hang). */
+function deleteIndexedDatabase(name: string): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      const request = indexedDB.deleteDatabase(name);
+      request.onsuccess = () => resolve();
+      request.onerror = () => resolve();
+      request.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 
 function reqObject(params: unknown): Record<string, unknown> {
@@ -412,12 +430,13 @@ export class VaultService {
 
   static async openFromMasterKey(
     masterKey: Uint8Array,
-    options: { backend?: RawBackend; mediaBackend?: MediaBlobBackend; mediaQuotaBytes?: number; lockManager?: LockManagerLike | null } = {},
+    options: { backend?: RawBackend; mediaBackend?: MediaBlobBackend; mediaQuotaBytes?: number; lockManager?: LockManagerLike | null; backendPinStore?: import('../storage/backend').BackendPinStore } = {},
   ): Promise<VaultService> {
     const db = await VaultDatabase.open({
       masterKey,
       ...(options.backend !== undefined ? { backend: options.backend } : {}),
       ...(options.lockManager !== undefined ? { lockManager: options.lockManager } : {}),
+      ...(options.backendPinStore !== undefined ? { backendPinStore: options.backendPinStore } : {}),
     });
     const mediaStore = await MediaStore.open({
       masterKey,
@@ -566,6 +585,29 @@ export class VaultService {
         return { ok: await this.db.updateMessageStatus(reqString(p, 'id'), reqString(p, 'status')) };
       case 'deleteMessage':
         return { ok: await this.db.deleteMessage(reqString(p, 'id')) };
+      case 'putCallLog': {
+        const mediaTypeRaw = reqString(p, 'mediaType');
+        const directionRaw = reqString(p, 'direction');
+        const outcomeRaw = reqString(p, 'outcome');
+        if (mediaTypeRaw !== 'voice' && mediaTypeRaw !== 'video') throw new Error('vault: invalid mediaType');
+        if (directionRaw !== 'outgoing' && directionRaw !== 'incoming') throw new Error('vault: invalid direction');
+        if (outcomeRaw !== 'completed' && outcomeRaw !== 'missed' && outcomeRaw !== 'declined' && outcomeRaw !== 'failed') {
+          throw new Error('vault: invalid outcome');
+        }
+        const input: CallLogInput = {
+          id: reqString(p, 'id'),
+          conversationId: reqString(p, 'conversationId'),
+          peerUserId: reqString(p, 'peerUserId'),
+          mediaType: mediaTypeRaw as CallMediaType,
+          direction: directionRaw as CallDirection,
+          outcome: outcomeRaw as CallOutcome,
+          durationSec: Math.max(0, Math.trunc(optNumber(p, 'durationSec') ?? 0)),
+          createdAt: reqNumber(p, 'createdAt'),
+        };
+        return this.db.putCallLog(input);
+      }
+      case 'listCallLogs':
+        return this.db.listCallLogs(optNumber(p, 'limit') ?? 100);
       case 'enqueueOutbox':
         return this.db.enqueueOutbox({
           id: reqString(p, 'id'),
@@ -2152,6 +2194,7 @@ export interface VaultHostOptions {
   lockManager?: LockManagerLike | null;
   keyVaultStore?: KeyVaultStore;
   keyringHook?: KeyringHook | null;
+  backendPinStore?: import('../storage/backend').BackendPinStore;
 }
 
 export interface VaultInitParams {
@@ -2189,6 +2232,7 @@ export class VaultHost {
         ...(this.options.mediaBackend !== undefined ? { mediaBackend: this.options.mediaBackend } : {}),
         ...(this.options.mediaQuotaBytes !== undefined ? { mediaQuotaBytes: this.options.mediaQuotaBytes } : {}),
         ...(this.options.lockManager !== undefined ? { lockManager: this.options.lockManager } : {}),
+        ...(this.options.backendPinStore !== undefined ? { backendPinStore: this.options.backendPinStore } : {}),
       });
     } finally {
       memzero(masterKey);
@@ -2205,45 +2249,122 @@ export class VaultHost {
       store,
       ...(this.options.keyringHook !== undefined ? { keyringHook: this.options.keyringHook } : {}),
     });
+    const secret = p.passphrase ?? p.pin;
     try {
       await vault.unlockPasswordless();
+      try {
+        return vault.getMasterKey();
+      } finally {
+        vault.lock();
+      }
     } catch {
-      const secret = p.passphrase ?? p.pin;
-      if (secret !== undefined) {
-        try {
-          await vault.unlockWithPassphrase(secret);
-        } catch {
-          if (p.create !== true) {
+      // Bug 1 (P0): NEVER generate a fresh master key over an existing
+      // setup. The previous code created (and overwrote the wrap with) a
+      // brand-new key on ANY transient unlock failure when the caller
+      // passed create:true — orphaning the database sealed under the old
+      // key and making every later open fail with VaultUnlockError
+      // ("Could not unlock the local vault", permanently). Creation is
+      // now gated on the store being verifiably empty.
+      let hasSetup: boolean;
+      try {
+        hasSetup = await vault.hasAnySetup();
+      } catch {
+        // Cannot even probe the key store: fail closed, never create.
+        throw new Error('vault: unable to unlock (key store unavailable)');
+      }
+      if (hasSetup) {
+        if (secret !== undefined) {
+          try {
+            await vault.unlockWithPassphrase(secret);
+            try {
+              return vault.getMasterKey();
+            } finally {
+              vault.lock();
+            }
+          } catch {
             throw new Error('vault: unable to unlock (wrong passphrase/PIN?)');
           }
-          const created = await KeyVault.create({ store, passphrase: secret });
-          try {
-            return created.getMasterKey();
-          } finally {
-            created.lock();
-          }
         }
-      } else if (p.create === true) {
-        const created = await KeyVault.create({ store });
-        try {
-          return created.getMasterKey();
-        } finally {
-          created.lock();
-        }
-      } else {
+        throw new Error('vault: unable to unlock (passwordless unlock failed)');
+      }
+      // Truly first-run on this origin: safe to create.
+      if (p.create !== true) {
         throw new Error('vault: unable to unlock (no passwordless key, passphrase required)');
       }
+      const created = await KeyVault.create({
+        store,
+        ...(this.options.keyringHook !== undefined ? { keyringHook: this.options.keyringHook } : {}),
+        ...(secret !== undefined ? { passphrase: secret } : {}),
+      });
+      try {
+        return created.getMasterKey();
+      } finally {
+        created.lock();
+      }
+    }
+  }
+
+  /**
+   * Local-vault reset (Bug 1 escape hatch): close the service, then wipe
+   * the keyvault wrap, the vault database(s), the backend pin, and OPFS
+   * media/pool directories — best-effort per store so one failing store
+   * never blocks the rest. After reset, the next init({create:true})
+   * legitimately creates a fresh vault. No secrets are logged.
+   */
+  async resetVault(): Promise<{ ok: true }> {
+    await this.close().catch(() => undefined);
+    const store = this.options.keyVaultStore ?? new IdbKeyVaultStore();
+    try {
+      if (typeof store.clearAll === 'function') {
+        await store.clearAll();
+      } else {
+        for (const key of KEYVAULT_METADATA_KEYS) {
+          await store.deleteMetadata(key).catch(() => undefined);
+        }
+        await store.clearCryptoKey().catch(() => undefined);
+      }
+    } catch {
+      // continue wiping the remaining stores
+    }
+    if (this.options.backend !== undefined) {
+      await this.options.backend.clearAll?.().catch(() => undefined);
+    } else if (typeof indexedDB !== 'undefined') {
+      for (const name of ['nullwire-vault-db', 'nullwire-backend-pin']) {
+        await deleteIndexedDatabase(name).catch(() => undefined);
+      }
+    }
+    if (this.options.mediaBackend !== undefined) {
+      const names = await this.options.mediaBackend.list().catch(() => [] as string[]);
+      for (const name of names) {
+        await this.options.mediaBackend.delete(name).catch(() => undefined);
+      }
+    } else if (typeof indexedDB !== 'undefined') {
+      await deleteIndexedDatabase('nullwire-media').catch(() => undefined);
     }
     try {
-      return vault.getMasterKey();
-    } finally {
-      vault.lock();
+      const nav = (globalThis as { navigator?: Navigator }).navigator;
+      if (typeof nav?.storage?.getDirectory === 'function') {
+        const root = await nav.storage.getDirectory();
+        for (const entry of ['nullwire-sahpool', 'media'] as const) {
+          await root.removeEntry(entry, { recursive: true }).catch(() => undefined);
+        }
+      }
+    } catch {
+      // OPFS unavailable: nothing to wipe there.
     }
+    return { ok: true };
   }
 
   async handle(method: string, params: unknown): Promise<unknown> {
     if (method === 'init') {
       return this.init(params);
+    }
+    if (method === 'close') {
+      await this.close();
+      return { ok: true };
+    }
+    if (method === 'resetVault') {
+      return this.resetVault();
     }
     if (this.service === null) {
       throw new Error('vault: not initialized');

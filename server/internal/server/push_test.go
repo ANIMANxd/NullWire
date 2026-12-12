@@ -2,7 +2,9 @@ package server_test
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -96,5 +98,55 @@ func TestOfflineMessageTriggersOneMetadataFreeWake(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := sender.count(); got != 1 {
 		t.Fatalf("pushes after two offline messages = %d, want 1 (debounced)", got)
+	}
+}
+
+// TestPushConfigEndpoint (Bug 5): GET /api/push-config exposes only the
+// public VAPID key + enabled flag — never the private key or subject.
+func TestPushConfigEndpoint(t *testing.T) {
+	const pub = "BPubKeyCanaryForPushConfigEndpointTestOnly1234567890"
+	const priv = "BPrivKeyCanaryMustNeverLeakFromPushConfigEndpoint123"
+	sender := &fakePushSender{}
+	dispatcher := push.New(push.Config{PublicKey: pub, PrivateKey: priv, Subject: "mailto:ops@example.test", Sender: sender})
+	h := newHarness(t, func(cfg *server.Config) { cfg.Push = dispatcher }, nil, nil)
+
+	resp, err := http.Get(h.ts.URL + "/api/push-config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push-config status = %d, want 200", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	got := string(body)
+	if got != `{"enabled":true,"vapidPublicKey":"`+pub+`"}` {
+		t.Fatalf("push-config body = %s", got)
+	}
+	if strings.Contains(got, priv) || strings.Contains(got, "mailto:") {
+		t.Fatalf("push-config leaked secret material: %s", got)
+	}
+
+	// Disabled dispatcher (no VAPID config): enabled:false, empty key.
+	h2 := newHarness(t, func(cfg *server.Config) { cfg.Push = push.New(push.Config{}) }, nil, nil)
+	resp2, err := http.Get(h2.ts.URL + "/api/push-config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	body2, _ := io.ReadAll(resp2.Body)
+	if string(body2) != `{"enabled":false,"vapidPublicKey":""}` {
+		t.Fatalf("disabled push-config body = %s", body2)
+	}
+
+	// Non-GET is rejected.
+	req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/api/push-config", nil)
+	resp3, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	if resp3.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST push-config status = %d, want 405", resp3.StatusCode)
 	}
 }

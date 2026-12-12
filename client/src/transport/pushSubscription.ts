@@ -13,9 +13,13 @@
  * which must be invoked synchronously from a user click handler (the
  * Settings toggle). Detection/refresh paths never prompt.
  *
- * The public VAPID key is baked in at build time
- * (`VITE_VAPID_PUBLIC_KEY`) and must match the relay's
- * `NULLWIRE_VAPID_PUBLIC_KEY` (mint a pair with `nullwire-relay vapid-gen`).
+ * The relay is the source of truth for the VAPID public key (Bug 5):
+ * clients fetch `GET /api/push-config` (`{enabled, vapidPublicKey}` —
+ * public key only) from the configured relay and subscribe with that
+ * key, re-registering on every WS AUTH_OK. The build-time
+ * `VITE_VAPID_PUBLIC_KEY` remains only as a fallback for when the relay
+ * config endpoint is unreachable (e.g. local dev); mint relay pairs
+ * with `nullwire-relay vapid-gen`.
  */
 
 import type { PushRegisterPayload } from '../protocol';
@@ -59,6 +63,91 @@ export interface PushManagerLike {
 
 export interface PushRegistrationLike {
   pushManager: PushManagerLike;
+  showNotification?: (title: string, options?: { body?: string; tag?: string }) => Promise<void>;
+}
+
+/** Relay push configuration from GET /api/push-config (Bug 5). */
+export interface PushConfig {
+  enabled: boolean;
+  vapidPublicKey: string;
+}
+
+/** HTTP(S) base URL of the relay for a ws(s)/bare serverUrl, or null. */
+export function relayHttpBaseUrl(serverUrl: string): string | null {
+  const trimmed = serverUrl.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const url = new URL(trimmed.includes('://') ? trimmed : `ws://${trimmed}`);
+    const protocol = url.protocol === 'wss:' ? 'https:' : url.protocol === 'ws:' ? 'http:' : url.protocol;
+    if (protocol !== 'http:' && protocol !== 'https:') return null;
+    return `${protocol}//${url.host}`;
+  } catch {
+    return null;
+  }
+}
+
+type PushConfigFetch = (
+  input: string,
+  init?: { signal?: AbortSignal; headers?: Record<string, string> },
+) => Promise<{ ok: boolean; json: () => Promise<unknown> }>;
+
+/**
+ * Fetch the relay's public push config (bounded). Returns null when the
+ * relay is unreachable/unparseable (callers may fall back to the
+ * build-time key); a reachable relay reporting disabled returns
+ * `{enabled:false, vapidPublicKey:''}` so the UI can say exactly that.
+ * The response carries only the PUBLIC key — nothing secret to leak.
+ */
+export async function fetchPushConfig(
+  serverUrl: string,
+  fetchFn?: PushConfigFetch,
+  timeoutMs = 3_000,
+): Promise<PushConfig | null> {
+  const base = relayHttpBaseUrl(serverUrl);
+  const doFetch = fetchFn ?? (globalThis.fetch?.bind(globalThis) as PushConfigFetch | undefined);
+  if (base === null || doFetch === undefined) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (controller !== null && timeoutMs > 0) {
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+    }
+    const response = await doFetch(`${base}/api/push-config`, {
+      headers: { Accept: 'application/json' },
+      ...(controller !== null ? { signal: controller.signal } : {}),
+    });
+    if (!response.ok) return null;
+    const body = (await response.json()) as { enabled?: unknown; vapidPublicKey?: unknown };
+    const key = typeof body.vapidPublicKey === 'string' ? body.vapidPublicKey.trim() : '';
+    if (body.enabled === true && key.length > 0 && key.length <= 200) {
+      return { enabled: true, vapidPublicKey: key };
+    }
+    return { enabled: false, vapidPublicKey: '' };
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** Show a local test notification via the SW registration (Bug 5). */
+export async function showTestNotification(
+  env?: PushEnvironment,
+): Promise<boolean> {
+  const environment = env ?? browserPushEnvironment();
+  if (!isSupported(environment)) return false;
+  if ((environment.notification?.permission ?? 'default') !== 'granted') return false;
+  try {
+    const registration = await awaitRegistration(environment, 1_500);
+    if (registration?.showNotification === undefined) return false;
+    await registration.showNotification('NullWire', {
+      body: 'Test notification — NullWire push is working',
+      tag: 'nullwire-test',
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface NotificationLike {
@@ -218,9 +307,10 @@ async function awaitRegistration(
  * transport sends after every successful WS authentication.
  */
 export async function currentPushSubscriptionPayload(
-  env: PushEnvironment = browserPushEnvironment(),
+  envInput?: PushEnvironment,
   vapidPublicKey: string = VAPID_PUBLIC_KEY,
 ): Promise<PushRegisterPayload | null> {
+  const env = envInput ?? browserPushEnvironment();
   if (!isSupported(env)) return null;
   try {
     const registration = await awaitRegistration(env, 1_500);
@@ -248,9 +338,10 @@ export async function currentPushSubscriptionPayload(
 
 /** Resolve the Settings toggle state. Never requests permission. */
 export async function getPushUiState(
-  env: PushEnvironment = browserPushEnvironment(),
+  envInput?: PushEnvironment,
   vapidPublicKey: string = VAPID_PUBLIC_KEY,
 ): Promise<PushUiState> {
+  const env = envInput ?? browserPushEnvironment();
   if (!isSupported(env)) return 'unsupported';
   if (needsHomeScreenForPush(env)) return 'needs-home-screen';
   if (vapidPublicKey.trim().length === 0) return 'unconfigured';
@@ -278,9 +369,10 @@ function applicationServerKeyMatches(sub: PushSubscriptionLike, expected: Uint8A
  * only call site of `Notification.requestPermission()` in the app.
  */
 export async function enablePushNotifications(
-  env: PushEnvironment = browserPushEnvironment(),
+  envInput?: PushEnvironment,
   vapidPublicKey: string = VAPID_PUBLIC_KEY,
 ): Promise<PushRegisterPayload> {
+  const env = envInput ?? browserPushEnvironment();
   if (!isSupported(env) || env.notification === undefined || env.serviceWorkerReady === undefined) {
     throw new Error('Push notifications are not supported in this browser.');
   }
