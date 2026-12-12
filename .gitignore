@@ -1,0 +1,13 @@
+# Dependencies and build output
+node_modules/
+dist/
+.svelte-kit/
+
+# Go build output
+server/nullwire-relay
+server/nullwire-relay.exe
+*.test
+
+# Local tooling / OS noise
+*.log
+.DS_Store
