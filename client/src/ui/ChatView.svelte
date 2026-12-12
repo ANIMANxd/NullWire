@@ -260,7 +260,7 @@
     const el = textareaEl;
     if (el === null) return;
     el.style.height = 'auto';
-    const max = 118;
+    const max = 120; // 5 lines × 24px leading
     el.style.height = `${Math.min(el.scrollHeight, max)}px`;
     el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
   }
@@ -782,7 +782,7 @@
               onclick={() => {
                 showAttach = !showAttach;
               }}
-              class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95 {showAttach ? 'bg-surface-active-row text-on-surface' : ''}"
+              class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95 {showAttach ? 'bg-surface-active-row text-on-surface' : ''}"
             >
               <Icon name="paperclip" size={20} />
             </button>
@@ -825,14 +825,14 @@
               </div>
             {/if}
           </div>
-          <div class="flex min-h-10 min-w-0 flex-1 items-center rounded-xl border border-outline bg-surface-elevated px-lg py-xs focus-within:border-on-surface-muted">
+          <div class="flex min-h-[44px] min-w-0 flex-1 items-center rounded-xl border border-outline bg-surface-elevated px-lg py-2 focus-within:border-on-surface-muted">
             <textarea
               bind:this={textareaEl}
               aria-label="Encrypted message"
               placeholder="Encrypted message..."
               autocomplete="off"
               rows="1"
-              class="max-h-[118px] w-full resize-none overflow-hidden border-none bg-transparent p-0 font-body text-body-sm leading-[18px] text-on-surface placeholder:text-on-surface-muted focus:outline-none"
+              class="max-h-[120px] w-full resize-none overflow-hidden border-none bg-transparent p-0 font-body text-[16px] leading-[24px] text-on-surface placeholder:text-on-surface-muted focus:outline-none"
               bind:value={draft}
               onkeydown={onComposerKeydown}
             ></textarea>
@@ -841,7 +841,7 @@
             <button
               type="submit"
               aria-label="Send encrypted message"
-              class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-primary bg-primary text-on-primary transition-colors duration-state-change ease-state-change active:scale-95"
+              class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-primary bg-primary text-on-primary transition-colors duration-state-change ease-state-change active:scale-95"
             >
               <Icon name="send" size={20} />
             </button>
@@ -853,7 +853,7 @@
                 showAttach = false;
                 showRecorder = true;
               }}
-              class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card active:scale-95"
+              class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface transition-colors duration-state-change ease-state-change hover:bg-surface-card active:scale-95"
             >
               <Icon name="mic" size={20} />
             </button>
