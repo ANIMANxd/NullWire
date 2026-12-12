@@ -531,3 +531,8 @@ Client: `src/storage/{backend,db,keyVault,mediaStore}.ts`, `src/workers/{vaultSe
 - Media-store backend (OPFS vs IDB) is not separately pinned; DB pinning covers identity/chats, and OPFS media init failure is permanent-class in practice (private mode), so it resolves consistently per profile.
 - Test Push uses the local SW notification check (allowed alternative); a relay-triggered authenticated test push endpoint remains a possible follow-up.
 - Call logs for group calls and large-file call pills apply to direct chats (call engine is 1-to-1); incoming calls from a non-primary linked device resolve the conversation by that device id as before.
+
+### Post-Milestone-12 polish fix (2026-12-12, same session)
+
+- **Sidebar footer truncation:** the single-row desktop footer (`Zero-disk • Encrypted locally` + full `RELAY • NNNms`) squeezed the local-storage copy mid-word at 300px (`Encrypted l..`). Footer is now two stacked rows (local copy on its own line, relay status indented beneath it) so neither truncates.
+- **Composer vertical alignment:** the textarea pill was shorter (~34px) than the 40px paperclip/mic buttons in the bottom-aligned composer row, making the icons sit slightly high. The pill container now has `min-h-10` so all three align flush at single-line height (multiline growth still bottom-aligns the buttons). Verified: `pnpm typecheck` 0 errors/0 warnings.

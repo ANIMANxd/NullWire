@@ -825,7 +825,7 @@
               </div>
             {/if}
           </div>
-          <div class="flex min-w-0 flex-1 items-center rounded-xl border border-outline bg-surface-elevated px-lg py-xs focus-within:border-on-surface-muted">
+          <div class="flex min-h-10 min-w-0 flex-1 items-center rounded-xl border border-outline bg-surface-elevated px-lg py-xs focus-within:border-on-surface-muted">
             <textarea
               bind:this={textareaEl}
               aria-label="Encrypted message"
