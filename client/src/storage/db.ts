@@ -448,16 +448,19 @@ export class VaultDatabase {
    * with {@link VaultUnlockError}.
    */
   static async open(options: VaultDatabaseOptions): Promise<VaultDatabase> {
-    // Retry briefly (8 attempts x ~200ms ≈ 1.5s) when another instance
-    // (usually the previous page's still-terminating worker after a
-    // reload) momentarily holds the vault lock / OPFS access handle.
-    // A genuinely open second tab still fails cleanly with VaultLockError
-    // after the retries (Bug 1 fix 1). Crucially, any backend opened by a
-    // failed attempt is CLOSED before the next attempt: the previous
-    // loop leaked SAHPool sync access handles, so every retry collided
-    // with its own leaked handle and silently flipped to IndexedDB.
-    const attempts = 8;
-    const retryDelayMs = options.retryDelayMs ?? 200;
+    // Retry with a growing backoff (10 attempts over ~5s) when another
+    // instance (usually the previous page's still-terminating worker
+    // after a reload/close+reopen) momentarily holds the vault lock /
+    // OPFS access handle. Slow phones can take several seconds to
+    // release SAHPool handles (field report: ERR_OPFS_HANDLE on Android
+    // reopen), so the earlier flat 8x200ms budget was too tight. A
+    // genuinely open second tab still fails cleanly with VaultLockError
+    // after the retries. Crucially, any backend opened by a failed
+    // attempt is CLOSED before the next attempt: the previous loop
+    // leaked SAHPool sync access handles, so every retry collided with
+    // its own leaked handle and silently flipped to IndexedDB.
+    const backoffMs = [200, 250, 350, 450, 550, 700, 850, 1000, 1200];
+    const attempts = backoffMs.length + 1;
     let lastError: unknown = null;
     for (let attempt = 0; attempt < attempts; attempt++) {
       let backend: RawBackend | undefined;
@@ -478,8 +481,9 @@ export class VaultDatabase {
         if (attempt === attempts - 1) {
           throw error instanceof VaultLockError ? error : new BackendBusyError();
         }
-        if (retryDelayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        const delayMs = options.retryDelayMs ?? backoffMs[attempt] ?? 1200;
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
         }
       }
     }

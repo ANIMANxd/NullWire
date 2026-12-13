@@ -8,6 +8,7 @@ import {
   VaultDatabase,
   VaultLockError,
   VaultUnlockError,
+  isTransientBackendError,
   type LockManagerLike,
 } from '../db';
 
@@ -271,7 +272,7 @@ describe('single-tab lock coordination', () => {
     const locks = new FakeLockManager();
     const db1 = await VaultDatabase.open({ masterKey: MASTER_KEY, backend, lockManager: locks });
     await expect(
-      VaultDatabase.open({ masterKey: MASTER_KEY, backend, lockManager: locks }),
+      VaultDatabase.open({ masterKey: MASTER_KEY, backend, lockManager: locks, retryDelayMs: 10 }),
     ).rejects.toThrowError(VaultLockError);
     await db1.close();
     // Give the fake lock's finally block a tick to release.
@@ -349,6 +350,15 @@ describe('single-tab lock coordination', () => {
     const reopened = await openDb(backend);
     expect((await reopened.getContact('u1'))?.displayName).toBe('After Retry');
     await reopened.close();
+  });
+
+  it('isTransientBackendError covers OPFS-busy shapes but not permanent errors', () => {
+    expect(isTransientBackendError(new Error('unable to open database file'))).toBe(true);
+    expect(isTransientBackendError(new Error('SQLITE_CANTOPEN: cannot open file'))).toBe(true);
+    expect(isTransientBackendError(new DOMException('nope', 'NoModificationAllowedError'))).toBe(true);
+    expect(isTransientBackendError(new Error('database is locked'))).toBe(true);
+    expect(isTransientBackendError(new Error('invalid prekey signature'))).toBe(false);
+    expect(isTransientBackendError(new Error('vault: unable to unlock with the provided master key'))).toBe(false);
   });
 
   it('does not retry permanent unlock failures (wrong master key)', async () => {

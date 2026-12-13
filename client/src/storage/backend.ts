@@ -41,7 +41,7 @@ export interface RawBackend {
 export function isTransientBackendError(error: unknown): boolean {
   if (error instanceof Error && error.name === 'NoModificationAllowedError') return true;
   const message = error instanceof Error ? error.message : String(error);
-  return /access handle|NoModificationAllowed|database is locked|SQLITE_BUSY|would block|SAHPool.*(exist|open|busy)|already (open|installed)/i.test(message);
+  return /access handle|NoModificationAllowed|database is locked|SQLITE_BUSY|SQLITE_CANTOPEN|unable to open|cannot open|sync access|would block|SAHPool.*(exist|open|busy)|already (open|installed)/i.test(message);
 }
 
 // --- vault backend pin (Bug 1 fix) -------------------------------------------------

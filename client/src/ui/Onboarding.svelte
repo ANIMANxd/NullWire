@@ -13,10 +13,14 @@
   let displayName = $state('');
   let serverUrl = $state('');
 
-  // Seed the form once from any previously saved values.
+  // Seed the form once from any previously saved values; brand-new
+  // visitors served from this origin (e.g. *.workers.dev) default to
+  // this origin's relay so only a name + invite token are needed.
   onMount(() => {
     displayName = store.displayName;
-    serverUrl = store.serverUrl;
+    serverUrl =
+      store.serverUrl ||
+      `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
   });
   let inviteToken = $state('');
   let busy = $state(false);

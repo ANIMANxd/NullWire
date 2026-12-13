@@ -1,0 +1,6 @@
+packages:
+  - 'relay-cf'
+
+allowBuilds:
+  esbuild: true
+  workerd: true

@@ -1,0 +1,33 @@
+{
+  // NullWire edge relay — Cloudflare Workers Free Plan.
+  // Secrets (never commit): NULLWIRE_INVITE_SECRET, NULLWIRE_VAPID_PRIVATE_KEY,
+  // NULLWIRE_ALLOWLIST_KEYS, NULLWIRE_METERED_API_KEY, NULLWIRE_CF_TURN_API_TOKEN —
+  // set with `wrangler secret put <NAME>`. See docs/DEPLOY_CLOUDFLARE.md.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nullwire-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    "directory": "../client/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/ws", "/healthz", "/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RELAY",
+        "class_name": "NullWireRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NullWireRelay"]
+    }
+  ],
+  "vars": {}
+}
