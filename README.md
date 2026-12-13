@@ -51,46 +51,27 @@ Production hosting — Oracle Always Free with embedded TURN, a home Pi behind a
 
 ## Architecture in 30 seconds
 
-<svg viewBox="0 0 860 300" width="860" role="img" aria-label="NullWire architecture: phone, laptop, and desktop clients talk through a zero-storage relay that only routes opaque ciphertext; push services carry only a generic wake; calls and large files go direct peer-to-peer." font-family="Inter, system-ui, sans-serif">
-  <defs>
-    <marker id="arrM" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" fill="#8E95A2"></path>
-    </marker>
-    <marker id="arrE" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" fill="#22C55E"></path>
-    </marker>
-  </defs>
-  <rect x="30" y="30" width="210" height="54" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="46" y="55" fill="#F4F5F7" font-size="14" font-weight="600">Phone PWA</text>
-  <text x="46" y="73" fill="#8E95A2" font-size="11">Encrypted vault · keys on-device</text>
-  <rect x="30" y="110" width="210" height="54" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="46" y="135" fill="#F4F5F7" font-size="14" font-weight="600">Laptop PWA</text>
-  <text x="46" y="153" fill="#8E95A2" font-size="11">Encrypted vault · keys on-device</text>
-  <rect x="30" y="190" width="210" height="54" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="46" y="215" fill="#F4F5F7" font-size="14" font-weight="600">Desktop (Tauri)</text>
-  <text x="46" y="233" fill="#8E95A2" font-size="11">Encrypted vault · keys on-device</text>
-  <line x1="258" y1="57" x2="312" y2="57" stroke="#8E95A2" stroke-width="1.5" marker-start="url(#arrM)" marker-end="url(#arrM)"></line>
-  <line x1="258" y1="137" x2="312" y2="137" stroke="#8E95A2" stroke-width="1.5" marker-start="url(#arrM)" marker-end="url(#arrM)"></line>
-  <line x1="258" y1="217" x2="312" y2="217" stroke="#8E95A2" stroke-width="1.5" marker-start="url(#arrM)" marker-end="url(#arrM)"></line>
-  <text x="285" y="45" fill="#8E95A2" font-size="10" text-anchor="middle">ciphertext only</text>
-  <path d="M256 70 V120" fill="none" stroke="#22C55E" stroke-width="1.5" stroke-dasharray="5 4" marker-start="url(#arrE)" marker-end="url(#arrE)"></path>
-  <text x="285" y="98" fill="#22C55E" font-size="10" text-anchor="middle">direct P2P</text>
-  <text x="285" y="110" fill="#22C55E" font-size="10" text-anchor="middle">calls + files</text>
-  <rect x="330" y="90" width="240" height="120" rx="8" fill="#191C22" stroke="#242830"></rect>
-  <text x="450" y="122" fill="#F4F5F7" font-size="14" font-weight="600" text-anchor="middle">Relay — zero storage</text>
-  <text x="450" y="145" fill="#8E95A2" font-size="11" text-anchor="middle">Go binary (RAM-only)</text>
-  <text x="450" y="163" fill="#8E95A2" font-size="11" text-anchor="middle">or Cloudflare Workers + DO</text>
-  <text x="450" y="181" fill="#8E95A2" font-size="11" text-anchor="middle">routes opaque frames · no disk history</text>
-  <rect x="630" y="30" width="200" height="64" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="646" y="55" fill="#F4F5F7" font-size="14" font-weight="600">Push service</text>
-  <text x="646" y="73" fill="#8E95A2" font-size="11">wake only: {"t":"wake"}</text>
-  <rect x="630" y="206" width="200" height="64" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="646" y="231" fill="#F4F5F7" font-size="14" font-weight="600">STUN / TURN</text>
-  <text x="646" y="249" fill="#8E95A2" font-size="11">call paths · free tiers</text>
-  <path d="M450 90 V62 H612" fill="none" stroke="#8E95A2" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrM)"></path>
-  <text x="545" y="52" fill="#8E95A2" font-size="10" text-anchor="middle">generic wake</text>
-  <path d="M570 185 L612 238" fill="none" stroke="#8E95A2" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrM)"></path>
-</svg>
+```mermaid
+flowchart LR
+  subgraph Clients["Your devices — encrypted vaults"]
+    Phone["Phone PWA"]
+    Laptop["Laptop PWA"]
+    Desktop["Desktop (Tauri)"]
+  end
+  subgraph Relay["Relay — zero storage"]
+    RelayCore["Go binary (RAM-only)<br/>or Cloudflare Workers + DO<br/>routes opaque frames only"]
+  end
+  Push["Push service<br/>wake only: t = wake"]
+  Turn["STUN / TURN<br/>free tiers"]
+  Clients -->|"ciphertext only"| RelayCore
+  RelayCore -->|"generic wake"| Push
+  RelayCore -.->|"ICE config"| Turn
+  Phone -.->|"direct P2P: calls + large files"| Laptop
+  classDef box fill:#121418,stroke:#242830,color:#F4F5F7;
+  classDef core fill:#191C22,stroke:#242830,color:#F4F5F7;
+  class Phone,Laptop,Desktop,Push,Turn box;
+  class RelayCore core;
+```
 
 - **Relay** (`server/`) — one static Go binary. 46-byte binary frames (`docs/PROTOCOL.md`), token-bucket rate limits, a bounded RAM mailbox (5 MiB/device, 72 h TTL, wiped on ACK), VAPID push dispatch with 15-second debouncing, optional embedded Pion TURN. HTTP logs are discarded; the only log lines are coarse startup/shutdown notices. The same wire protocol also runs as **`relay-cf/`** — a Cloudflare Workers + Durable Objects edge relay (WebSocket hibernation, ephemeral SQLite tables for mailbox/prekeys/push state, Static Assets serving the PWA on the same origin) for free-plan hosting with no credit card.
 - **Client** (`client/`) — Svelte 5 PWA (initial JS ~104 kB gzip). All cryptography, SQLite-WASM storage, and media compression run in Web Workers; the UI thread never touches a key. Chat histories render in 30-row cursor-paginated windows, so a four-year-old budget phone stays at 60 fps.
@@ -100,65 +81,44 @@ Production hosting — Oracle Always Free with embedded TURN, a home Pi behind a
 
 One message's journey:
 
-<svg viewBox="0 0 860 150" width="860" role="img" aria-label="Message journey: compose, compress in the media worker, encrypt in the vault worker, transit the relay mailbox as opaque frames, decrypt on the peer device, and the acknowledgement wipes the queued copy." font-family="Inter, system-ui, sans-serif">
-  <defs>
-    <marker id="arrJ" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" fill="#8E95A2"></path>
-    </marker>
-  </defs>
-  <rect x="8" y="42" width="156" height="66" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="86" y="68" fill="#F4F5F7" font-size="13" font-weight="600" text-anchor="middle">Compose</text>
-  <text x="86" y="86" fill="#8E95A2" font-size="10" text-anchor="middle">type · photo · voice</text>
-  <rect x="176" y="42" width="156" height="66" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="254" y="68" fill="#F4F5F7" font-size="13" font-weight="600" text-anchor="middle">Media worker</text>
-  <text x="254" y="86" fill="#8E95A2" font-size="10" text-anchor="middle">WebP / Opus compress</text>
-  <rect x="344" y="42" width="156" height="66" rx="8" fill="#191C22" stroke="#242830"></rect>
-  <text x="422" y="68" fill="#F4F5F7" font-size="13" font-weight="600" text-anchor="middle">Vault worker</text>
-  <text x="422" y="86" fill="#8E95A2" font-size="10" text-anchor="middle">Double Ratchet encrypt</text>
-  <rect x="512" y="42" width="156" height="66" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="590" y="68" fill="#F4F5F7" font-size="13" font-weight="600" text-anchor="middle">Relay mailbox</text>
-  <text x="590" y="86" fill="#8E95A2" font-size="10" text-anchor="middle">opaque frames · RAM / DO</text>
-  <rect x="680" y="42" width="156" height="66" rx="8" fill="#191C22" stroke="#242830"></rect>
-  <text x="758" y="68" fill="#F4F5F7" font-size="13" font-weight="600" text-anchor="middle">Peer device</text>
-  <text x="758" y="86" fill="#8E95A2" font-size="10" text-anchor="middle">decrypt → render</text>
-  <line x1="166" y1="75" x2="174" y2="75" stroke="#8E95A2" stroke-width="1.5" marker-end="url(#arrJ)"></line>
-  <line x1="334" y1="75" x2="342" y2="75" stroke="#8E95A2" stroke-width="1.5" marker-end="url(#arrJ)"></line>
-  <line x1="502" y1="75" x2="510" y2="75" stroke="#8E95A2" stroke-width="1.5" marker-end="url(#arrJ)"></line>
-  <line x1="670" y1="75" x2="678" y2="75" stroke="#8E95A2" stroke-width="1.5" marker-end="url(#arrJ)"></line>
-  <text x="430" y="132" fill="#8E95A2" font-size="11" text-anchor="middle">Plaintext exists only on devices — the relay sees routing ids + sealed bytes, and the ACK wipes the queued copy.</text>
-</svg>
+```mermaid
+flowchart LR
+  Compose["Compose<br/>type · photo · voice"] --> Compress["Media worker<br/>WebP / Opus compress"]
+  Compress --> Encrypt["Vault worker<br/>Double Ratchet encrypt"]
+  Encrypt --> Mailbox["Relay mailbox<br/>opaque frames · RAM / DO"]
+  Mailbox --> Peer["Peer device<br/>decrypt, then render"]
+  classDef box fill:#121418,stroke:#242830,color:#F4F5F7;
+  classDef vault fill:#191C22,stroke:#242830,color:#F4F5F7;
+  class Compose,Compress,Mailbox box;
+  class Encrypt,Peer vault;
+```
+
+_Plaintext exists only on devices — the relay sees routing ids + sealed bytes, and the ACK wipes the queued copy._
 
 Multi-device fan-out (one UserID, many devices):
 
-<svg viewBox="0 0 860 200" width="860" role="img" aria-label="Multi-device fan-out: each of your devices sends one ratchet-encrypted copy per verified device of the recipient, plus a self-sync copy to your other linked devices." font-family="Inter, system-ui, sans-serif">
-  <defs>
-    <marker id="arrF" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" fill="#8E95A2"></path>
-    </marker>
-    <marker id="arrFE" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" fill="#22C55E"></path>
-    </marker>
-  </defs>
-  <text x="20" y="22" fill="#8E95A2" font-size="11">YOU — ONE USERID</text>
-  <rect x="20" y="32" width="190" height="52" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="36" y="64" fill="#F4F5F7" font-size="14" font-weight="600">Phone</text>
-  <rect x="20" y="104" width="190" height="52" rx="8" fill="#121418" stroke="#242830"></rect>
-  <text x="36" y="136" fill="#F4F5F7" font-size="14" font-weight="600">Laptop</text>
-  <rect x="350" y="67" width="160" height="62" rx="8" fill="#191C22" stroke="#242830"></rect>
-  <text x="430" y="93" fill="#F4F5F7" font-size="14" font-weight="600" text-anchor="middle">Fan-out</text>
-  <text x="430" y="111" fill="#8E95A2" font-size="10" text-anchor="middle">1 copy per device</text>
-  <text x="645" y="22" fill="#8E95A2" font-size="11">FRIEND — ONE USERID</text>
-  <rect x="645" y="32" width="195" height="52" rx="8" fill="#121418" stroke="#1E4635"></rect>
-  <text x="661" y="64" fill="#F4F5F7" font-size="14" font-weight="600">Phone</text>
-  <rect x="645" y="104" width="195" height="52" rx="8" fill="#121418" stroke="#1E4635"></rect>
-  <text x="661" y="136" fill="#F4F5F7" font-size="14" font-weight="600">Laptop</text>
-  <line x1="212" y1="58" x2="348" y2="82" stroke="#8E95A2" stroke-width="1.5" marker-end="url(#arrF)"></line>
-  <line x1="212" y1="130" x2="348" y2="114" stroke="#22C55E" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrFE)"></line>
-  <text x="272" y="100" fill="#22C55E" font-size="10" text-anchor="middle">self-sync</text>
-  <line x1="512" y1="82" x2="643" y2="58" stroke="#8E95A2" stroke-width="1.5" marker-end="url(#arrF)"></line>
-  <line x1="512" y1="114" x2="643" y2="130" stroke="#8E95A2" stroke-width="1.5" marker-end="url(#arrF)"></line>
-  <text x="430" y="182" fill="#8E95A2" font-size="11" text-anchor="middle">Each copy has its own ratchet session · revoked or removed devices stop receiving ciphertext</text>
-</svg>
+```mermaid
+flowchart LR
+  subgraph You["You — one UserID"]
+    YourPhone["Phone"]
+    YourLaptop["Laptop"]
+  end
+  Fanout["Fan-out<br/>1 copy per device"]
+  subgraph Friend["Friend — one UserID"]
+    FriendPhone["Phone"]
+    FriendLaptop["Laptop"]
+  end
+  YourPhone --> Fanout
+  YourLaptop -.->|"self-sync"| Fanout
+  Fanout --> FriendPhone
+  Fanout --> FriendLaptop
+  classDef box fill:#121418,stroke:#242830,color:#F4F5F7;
+  classDef core fill:#191C22,stroke:#242830,color:#F4F5F7;
+  class YourPhone,YourLaptop,FriendPhone,FriendLaptop box;
+  class Fanout core;
+```
+
+_Each copy has its own ratchet session · revoked or removed devices stop receiving ciphertext._
 
 ## Repository map
 
