@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
 
   import { ChatStore } from '../state/chatStore.svelte';
-  import { shortDeviceId } from '../state/contactCard';
+  import { CONTACT_FRAGMENT, shortDeviceId } from '../state/contactCard';
   import AddFriend from './AddFriend.svelte';
   import CallOverlay from './CallOverlay.svelte';
   import CallsList from './CallsList.svelte';
@@ -17,11 +17,97 @@
   import SettingsSheet from './SettingsSheet.svelte';
 
   const store = new ChatStore();
+  const drafts = new Map<string, string>();
+  $effect(() => {
+    if (store.own === null) drafts.clear();
+  });
+
+  let pendingLink = $state('');
+  let openingLink = $state(false);
+  let handedOff = $state(false);
+  let channel: BroadcastChannel | null = null;
+  let bootTimer: number | undefined;
+  const vaultBusy = $derived(store.phase === 'error' &&
+    (store.vaultErrorCode === 'ERR_LOCK_BUSY' || store.vaultErrorCode === 'ERR_OPFS_HANDLE'));
+
+  function readContactLink(): void {
+    // Ignore embeds and speculative navigations. Only a real top-level
+    // visit should be able to add a contact.
+    if (window.top !== window || ('prerendering' in document && document.prerendering) ||
+        !location.hash.startsWith(CONTACT_FRAGMENT)) {
+      pendingLink = '';
+      return;
+    }
+    pendingLink = location.href;
+    if (handedOff) {
+      channel?.postMessage({ action: 'open', link: pendingLink });
+      if (store.phase === 'loading') bootTimer = window.setTimeout(() => void store.boot(), 300);
+    }
+    handedOff = false;
+  }
+
+  function clearContactLink(link: string): void {
+    if (pendingLink === link) pendingLink = '';
+    if (location.href === link) history.replaceState(history.state, '', location.pathname + location.search);
+  }
+
+  async function openFriend(link: string): Promise<void> {
+    openingLink = true;
+    try {
+      await store.openContactLink(link);
+      showAddFriend = showCreateGroup = showSettings = false;
+      panel = 'none';
+    } catch (error) {
+      store.errorMessage = error instanceof Error && error.message === 'This is your own contact link.'
+        ? error.message : 'Could not verify this contact link. Ask your friend to share a fresh link.';
+    } finally {
+      clearContactLink(link);
+      openingLink = false;
+    }
+  }
+
+  $effect(() => {
+    const link = pendingLink;
+    if (!link || openingLink || store.call !== null) return;
+    if (store.phase === 'ready') {
+      void openFriend(link);
+    } else if (vaultBusy) {
+      // Only the tab holding the vault lock can import the contact.
+      channel?.postMessage({ action: 'open', link });
+    }
+  });
+
+  function receiveContact(event: MessageEvent<unknown>): void {
+    const data = event.data;
+    if (!data || typeof data !== 'object' || !('action' in data) ||
+        !('link' in data) || typeof data.link !== 'string') return;
+    if (data.action === 'open' && store.phase === 'ready' &&
+        data.link.startsWith(location.origin + '/' + CONTACT_FRAGMENT)) {
+      pendingLink = data.link;
+      channel?.postMessage({ action: 'received', link: data.link });
+    } else if (data.action === 'received' && data.link === pendingLink &&
+        (store.phase === 'loading' || vaultBusy)) {
+      window.clearTimeout(bootTimer);
+      handedOff = true;
+      clearContactLink(data.link);
+    }
+  }
+
+  let showConnected = $state(false);
+  $effect(() => {
+    if (store.phase !== 'ready' || !store.isConnected) {
+      showConnected = false;
+      return;
+    }
+    showConnected = true;
+    const timeout = setTimeout(() => (showConnected = false), 3500);
+    return () => clearTimeout(timeout);
+  });
 
   let showAddFriend = $state(false);
   let showCreateGroup = $state(false);
   let showSettings = $state(false);
-  let mobilePanel = $state<'none' | 'calls' | 'vault'>('none');
+  let panel = $state<'none' | 'calls' | 'vault'>('none');
   let confirmReset = $state(false);
   // Fix 3: restricted in-app browsers (Instagram/FB/WhatsApp/…) degrade
   // calls, push, and durable storage — warn with a one-tap URL copy.
@@ -62,18 +148,61 @@
     }, 30);
   }
 
+  const modalOpen = $derived(showAddFriend || showCreateGroup || showSettings || panel !== 'none'
+    || store.call !== null || store.lightboxMessage !== null);
+
   function onGlobalKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented || event.isComposing || store.call || store.lightboxMessage) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault();
+      if (modalOpen) return;
+      if (window.innerWidth < 1200) store.inspectorOpen = false;
       focusLocalSearch();
       return;
     }
     if (event.key === 'Escape') {
+      if (!modalOpen && store.inspectorOpen) store.inspectorOpen = false;
       if (showAddFriend) showAddFriend = false;
       if (showCreateGroup) showCreateGroup = false;
       if (showSettings) showSettings = false;
-      if (mobilePanel !== 'none') mobilePanel = 'none';
+      if (panel !== 'none') panel = 'none';
     }
+  }
+
+  // Safari can pan and shrink only the visual viewport when the keyboard
+  // opens. Follow both edges without overriding pinch zoom or resizing twice
+  // on Android browsers that already resize the layout viewport.
+  function fitChatViewport(shell: HTMLElement) {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+
+    let frame = 0;
+    function fit(): void {
+      frame = 0;
+      if (!viewport || viewport.scale !== 1) {
+        shell.style.removeProperty('height');
+        shell.style.removeProperty('top');
+        return;
+      }
+      shell.style.height = viewport.height + 'px';
+      shell.style.top = Math.max(0, viewport.offsetTop) + 'px';
+    }
+    function schedule(): void {
+      if (!frame) frame = requestAnimationFrame(fit);
+    }
+
+    fit();
+    viewport.addEventListener('resize', schedule);
+    viewport.addEventListener('scroll', schedule);
+    window.addEventListener('resize', schedule);
+    return {
+      destroy() {
+        cancelAnimationFrame(frame);
+        viewport.removeEventListener('resize', schedule);
+        viewport.removeEventListener('scroll', schedule);
+        window.removeEventListener('resize', schedule);
+      },
+    };
   }
 
   function onPageHide(): void {
@@ -83,7 +212,21 @@
   }
 
   onMount(() => {
-    void store.boot();
+    readContactLink();
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel('nullwire-contact-links');
+      channel.onmessage = receiveContact;
+    }
+    window.addEventListener('hashchange', readContactLink);
+    document.addEventListener('prerenderingchange', readContactLink);
+    if (pendingLink && channel) {
+      // Hand off before opening SQLite. Some storage backends can wait on
+      // the existing window before they reach the vault lock check.
+      channel.postMessage({ action: 'open', link: pendingLink });
+      bootTimer = window.setTimeout(() => void store.boot(), 300);
+    } else {
+      void store.boot();
+    }
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', onGlobalKeydown);
       window.addEventListener('pagehide', onPageHide);
@@ -91,6 +234,10 @@
     }
     return () => {
       if (typeof window !== 'undefined') {
+        window.removeEventListener('hashchange', readContactLink);
+        document.removeEventListener('prerenderingchange', readContactLink);
+        window.clearTimeout(bootTimer);
+        channel?.close();
         window.removeEventListener('keydown', onGlobalKeydown);
         window.removeEventListener('pagehide', onPageHide);
         window.removeEventListener('beforeunload', onPageHide);
@@ -113,8 +260,8 @@
   }
 </script>
 
-{#if store.phase === 'loading'}
-  <main class="flex h-dvh w-full items-center justify-center overflow-hidden bg-surface px-lg">
+{#if store.phase === 'loading' && !handedOff}
+  <main class="flex h-dvh w-full items-center justify-center overflow-y-auto bg-surface px-lg">
     <section class="flex flex-col items-center gap-md text-center" aria-label="Loading">
       <Icon name="lock" size={28} class="text-primary" />
       <p class="font-headline text-headline-lg text-on-surface">NullWire</p>
@@ -123,9 +270,15 @@
       </p>
     </section>
   </main>
+{:else if handedOff}
+  <main class="flex h-dvh items-center justify-center bg-surface px-lg">
+    <p role="status" class="text-center font-body text-body-md text-on-surface">
+      Return to your open NullWire window to continue. You can close this tab.
+    </p>
+  </main>
 {:else if store.phase === 'error' && store.own === null}
-  <main class="flex h-dvh w-full items-center justify-center overflow-hidden bg-surface px-lg">
-    <section class="flex w-full max-w-[28rem] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
+  <main class="flex h-dvh w-full items-center justify-center overflow-y-auto bg-surface px-lg">
+    <section class="my-auto flex w-full max-w-[28rem] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
       <Icon name="alert" size={24} class="text-danger" />
       <p class="font-body text-body-sm text-on-surface">
         {store.errorMessage ?? 'Something went wrong opening the vault.'}
@@ -145,7 +298,9 @@
       >
         Retry Unlock
       </button>
-      {#if confirmReset}
+      {#if vaultBusy && pendingLink}
+        <p class="font-body text-body-sm text-on-surface-muted">Close the other window, then retry to open your friend’s chat.</p>
+      {:else if confirmReset}
         <p class="font-body text-body-sm text-danger">
           Erase the local vault on this device? Local chats will be erased unless backed up.
         </p>
@@ -178,9 +333,9 @@
     </section>
   </main>
 {:else if store.phase === 'onboarding'}
-  <Onboarding {store} />
+  <Onboarding {store} pendingContact={pendingLink} />
 {:else}
-  <div class="flex h-dvh w-full min-h-0 flex-col overflow-hidden bg-surface">
+  <div use:fitChatViewport inert={modalOpen} class="fixed inset-x-0 top-0 flex h-dvh w-full min-h-0 flex-col overflow-hidden bg-surface">
     {#if showInAppBanner}
       <div
         class="flex shrink-0 items-center gap-sm border-b border-outline bg-warning-container px-md py-xs text-on-warning-container"
@@ -207,8 +362,28 @@
         </button>
       </div>
     {/if}
+    {#if !store.isConnected || showConnected}
+      <div
+        role="status"
+        aria-live="polite"
+        class="flex shrink-0 items-center justify-center gap-sm px-sm py-xs text-center font-label text-label-md {store.isConnected
+          ? 'bg-primary-container text-on-primary-container'
+          : 'bg-warning-container text-on-warning-container'}"
+        style:padding-top={showInAppBanner ? '4px' : 'calc(env(safe-area-inset-top) + 4px)'}
+      >
+        <span aria-hidden="true" class="h-1.5 w-1.5 shrink-0 rounded-full {store.isConnected ? 'bg-primary' : 'bg-warning relay-dot'}"></span>
+        {#if store.isConnected}
+          Connected. You can chat now.
+        {:else if store.isConnecting}
+          Connecting to relay… Sending paused.
+        {:else}
+          Offline. Reconnecting… Sending paused.
+        {/if}
+      </div>
+    {/if}
     <!-- Responsive shell: mobile single-pane, tablet 2-pane, desktop 3-column -->
     <div
+      style:--chat-top-inset={showInAppBanner || showConnected || !store.isConnected ? '0px' : 'env(safe-area-inset-top)'}
       class="flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-surface text-on-surface md:grid md:grid-cols-[300px_minmax(0,1fr)] {store.inspectorOpen
         ? 'xl:grid-cols-[300px_minmax(0,1fr)_300px]'
         : 'xl:grid-cols-[300px_minmax(0,1fr)]'}"
@@ -231,14 +406,16 @@
           showSettings = true;
         }}
         onTab={(tab) => {
-          mobilePanel = tab;
+          panel = tab;
         }}
       />
     </aside>
 
     <main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden {store.chatOpenMobile ? 'flex' : 'hidden md:flex'}" aria-label="Active chat">
       {#if store.activeConversation !== null}
-        <ChatView {store} />
+        {#key store.activeConversation.id}
+          <ChatView {store} {drafts} />
+        {/key}
       {:else}
         <div class="flex min-h-0 flex-1 flex-col items-center justify-center gap-md px-lg text-center">
           <Icon name="lock" size={28} class="text-on-surface-muted" />
@@ -262,16 +439,20 @@
     </main>
 
     {#if store.inspectorOpen && store.activeConversation !== null}
+      <button type="button" aria-label="Dismiss conversation info" tabindex="-1"
+        class="fixed inset-0 z-40 bg-surface/60 xl:hidden" onclick={() => (store.inspectorOpen = false)}></button>
       <aside
-        class="fixed inset-y-0 right-0 z-40 flex h-full min-h-0 w-full max-w-[300px] flex-col overflow-hidden border-l border-outline bg-surface-sidebar xl:static xl:inset-auto xl:z-auto xl:h-full xl:w-auto xl:max-w-none xl:border-outline-desktop"
+        class="fixed inset-y-0 right-0 z-40 flex h-full min-h-0 w-full md:max-w-[300px] flex-col overflow-hidden border-l border-outline bg-surface-sidebar xl:static xl:inset-auto xl:z-auto xl:h-full xl:w-auto xl:max-w-none xl:border-outline-desktop"
         aria-label="Conversation security inspector"
       >
-        <ConversationInspector
-          {store}
-          onClose={() => {
-            store.inspectorOpen = false;
-          }}
-        />
+        {#key store.activeConversation.id}
+          <ConversationInspector
+            {store}
+            onClose={() => {
+              store.inspectorOpen = false;
+            }}
+          />
+        {/key}
       </aside>
     {/if}
     </div>
@@ -280,7 +461,7 @@
   {#if store.errorMessage !== null}
     <div
       role="alert"
-      class="fixed top-3 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-[28rem] -translate-x-1/2 items-center gap-sm rounded-md border border-outline bg-surface-elevated px-md py-sm"
+      class="fixed top-[max(12px,env(safe-area-inset-top))] left-1/2 z-[70] flex w-[calc(100%-2rem)] max-w-[28rem] -translate-x-1/2 items-center gap-sm rounded-md border border-outline bg-surface-elevated px-md py-sm"
       style="margin-top: env(safe-area-inset-top)"
     >
       <Icon name="alert" size={16} class="shrink-0 text-warning" />
@@ -332,38 +513,38 @@
 
 <ImageLightbox {store} />
 
-{#if mobilePanel !== 'none'}
+{#if panel !== 'none'}
   <div
-    class="fixed inset-0 z-50 flex items-end justify-center md:hidden"
+    class="fixed inset-0 z-50 flex items-end justify-center md:items-center"
     style="background: rgba(0,0,0,0.65)"
     role="dialog"
     aria-modal="true"
-    aria-label={mobilePanel === 'calls' ? 'Calls' : 'Vault'}
+    aria-label={panel === 'calls' ? 'Calls' : 'Vault'}
   >
     <div
-      class="flex max-h-[calc(100dvh-2rem)] w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg"
+      class="flex max-h-[calc(100dvh-2rem)] w-full flex-col gap-lg overflow-y-auto rounded-t-xl md:max-w-[32rem] md:rounded-xl border border-outline bg-surface p-lg"
       style="padding-bottom: max(env(safe-area-inset-bottom), 16px)"
     >
       <header class="flex items-center justify-between gap-sm">
         <h2 class="font-headline text-headline-lg text-on-surface">
-          {mobilePanel === 'calls' ? 'Calls' : 'Vault'}
+          {panel === 'calls' ? 'Calls' : 'Vault'}
         </h2>
         <button
           type="button"
           aria-label="Close panel"
           onclick={() => {
-            mobilePanel = 'none';
+            panel = 'none';
           }}
           class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-outline bg-surface-elevated text-on-surface hover:bg-surface-card active:scale-95"
         >
           <Icon name="x" size={18} />
         </button>
       </header>
-      {#if mobilePanel === 'calls'}
+      {#if panel === 'calls'}
         <CallsList
           {store}
           onCallStarted={() => {
-            mobilePanel = 'none';
+            panel = 'none';
           }}
         />
       {:else}
@@ -388,13 +569,13 @@
         <button
           type="button"
           onclick={() => {
-            mobilePanel = 'none';
+            panel = 'none';
             showSettings = true;
           }}
           class="inline-flex min-h-[44px] w-full items-center justify-center gap-xs rounded-full border border-outline bg-surface-card font-label text-label-md text-on-surface active:scale-95"
         >
           <Icon name="settings" size={16} />
-          <span>Relay & theme settings</span>
+          <span>All settings</span>
         </button>
       {/if}
     </div>

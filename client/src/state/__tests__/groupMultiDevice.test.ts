@@ -326,6 +326,74 @@ async function groupTexts(device: TestDevice, groupIdHex: string): Promise<strin
 }
 
 describe('Prompt 09: 3-user × 5-device group mesh', () => {
+  it('includes an inbound direct contact without a directory and keeps routing after learning its user ID', async () => {
+    const bus = new Bus();
+    const host = await makeDevice('Host', 'a1'.repeat(32), bus);
+    const phone = await makeDevice('Phone', 'b2'.repeat(32), bus);
+    const laptop = await makeDevice('Laptop', 'c3'.repeat(32), bus);
+    const all = [host, phone, laptop];
+    try {
+      for (const d of all) {
+        await d.messaging.init();
+        await connectDevice(d, bus);
+      }
+      // Only the creator knows the phone's signed card. The laptop initiated
+      // a direct chat, so the creator has a session but no device directory.
+      const dir = await phone.client.getDeviceDirectory();
+      const user = dir.users.find((entry) => entry.userIdHex === dir.ownUserIdHex)!;
+      await host.client.importUserDevices({
+        userIdHex: user.userIdHex,
+        userEd25519PublicKeyHex: user.userEd25519PublicKeyHex,
+        certificates: user.devices.map((d) => d.certificate),
+        revocations: [],
+      });
+      await laptop.messaging.sendText({ peerDeviceIdHex: host.deviceIdHex, text: 'direct hello' });
+      await pollUntil('learn direct contact', async () => !!await host.client.getContact(laptop.deviceIdHex));
+      expect((await host.client.getDeviceDirectory()).users).toHaveLength(2);
+      bus.sentLog.length = 0;
+      const meta = await host.messaging.createGroup({
+        name: 'Three',
+        members: [
+          { userIdHex: user.userIdHex, displayName: 'Phone' },
+          { userIdHex: laptop.deviceIdHex, displayName: 'Laptop' },
+        ],
+      });
+      const groupIdHex = meta.groupIdHex;
+      expect(bus.sentLog.filter((e) => e.to === phone.deviceIdHex)).toHaveLength(1);
+      expect(bus.sentLog.filter((e) => e.to === laptop.deviceIdHex)).toHaveLength(1);
+      for (const d of [phone, laptop]) {
+        await pollUntil('group in chat list', async () => (await d.client.listConversations()).some((c) => c.id === groupIdHex));
+      }
+      await host.messaging.sendGroupText({ groupIdHex, meta, text: 'welcome' });
+      for (const d of [phone, laptop]) {
+        await pollUntil('creator message', async () => (await groupTexts(d, groupIdHex)).includes('welcome'));
+      }
+      // Emulate a group saved by a previous client that skipped the laptop.
+      const old = await host.client.createGroup({
+        name: 'Existing', members: [{ userIdHex: laptop.deviceIdHex, displayName: 'Laptop' }],
+      });
+      expect(await laptop.client.getGroup(old.groupIdHex)).toBeNull();
+      expect(await host.messaging.resendGroupInvites(old.groupIdHex, true)).toBe(0);
+      await pollUntil('repaired group', async () => !!await laptop.client.getGroup(old.groupIdHex));
+      expect(await laptop.client.getGroup(old.groupIdHex)).toEqual(old);
+      await expect(laptop.messaging.resendGroupInvites(old.groupIdHex)).rejects.toThrow('creator');
+      expect(await host.messaging.resendGroupInvites(groupIdHex)).toBe(0);
+      await laptop.messaging.announceOwnDevicesTo(host.deviceIdHex);
+      await pollUntil('directory learned', async () => (await host.client.getDeviceDirectory()).users.length === 3);
+      await laptop.messaging.sendGroupText({ groupIdHex, meta, text: 'laptop reply' });
+      for (const d of [phone, host]) {
+        await pollUntil('laptop reply', async () => (await groupTexts(d, groupIdHex)).includes('laptop reply'));
+      }
+      await host.messaging.sendGroupText({ groupIdHex, meta, text: 'after directory' });
+      await pollUntil('device alias retained', async () => (await groupTexts(laptop, groupIdHex)).includes('after directory'));
+    } finally {
+      for (const d of all) {
+        d.ws.close();
+        await d.service.close();
+      }
+    }
+  }, 30_000);
+
   it('fan-out decrypts identically everywhere, self-sync works, removal stops delivery', async () => {
     const bus = new Bus();
     const alicePhone = await makeDevice('Alice Phone', 'a1'.repeat(32), bus);

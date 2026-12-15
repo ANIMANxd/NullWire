@@ -16,6 +16,24 @@
 
   let error = $state<string | null>(null);
   let removingUserId = $state<string | null>(null);
+  let sendingInvites = $state(false);
+  let inviteStatus = $state('');
+  let inviteGroupId = $state('');
+
+  async function resendInvites(id: string): Promise<void> {
+    sendingInvites = true;
+    inviteGroupId = id;
+    inviteStatus = '';
+    try {
+      const missed = await store.resendGroupInvites(id);
+      inviteStatus = missed ? 'Some invites could not be queued. Try again when everyone is online.' : 'Invitations queued. Chat history stays on each device.';
+    } catch {
+      inviteStatus = 'Could not resend invitations. Check your connection and try again.';
+    } finally {
+      sendingInvites = false;
+    }
+  }
+
   let editingName = $state(false);
   let draftName = $state('');
   const active = $derived(store.activeConversation);
@@ -113,8 +131,8 @@
   }
 </script>
 
-<div class="flex min-h-0 flex-1 flex-col gap-lg overflow-y-auto p-lg" style="padding-top: max(env(safe-area-inset-top), 16px)">
-  <div class="flex items-center justify-between gap-sm">
+<div class="flex min-h-0 flex-1 flex-col gap-lg overflow-y-auto p-lg [&>*]:shrink-0" style="padding-bottom: max(env(safe-area-inset-bottom), 16px); padding-top: max(env(safe-area-inset-top), 16px)">
+  <div class="sticky top-0 z-10 flex items-center justify-between gap-sm bg-surface-sidebar py-xs">
     <h2 class="font-title text-title-md text-on-surface">Conversation</h2>
     <button
       type="button"
@@ -145,7 +163,7 @@
         <span class="font-mono text-mono-sm text-on-surface-muted">RELAY</span>
         <RelayStatusPill
           connected={store.isConnected}
-          connecting={store.connection === 'connecting' || store.connection === 'authenticating'}
+          connecting={store.isConnecting}
           rttMs={store.rttMs}
         />
       </div>
@@ -186,7 +204,7 @@
       </h3>
       <ul class="divide-y divide-outline-subtle rounded-md border border-outline bg-bubble-incoming">
         {#each groupMeta.members as member, idx (member.userIdHex)}
-          {@const isOwn = store.ownUserIdHex !== null && member.userIdHex.toLowerCase() === store.ownUserIdHex.toLowerCase()}
+          {@const isOwn = member.userIdHex === store.ownUserIdHex || member.userIdHex === store.own?.deviceIdHex}
           <li class="flex items-center justify-between gap-sm px-md py-sm">
             <span class="flex min-w-0 items-center gap-xs">
               <span class="truncate font-body text-body-sm {memberColorClass(idx)}">
@@ -232,6 +250,16 @@
           </li>
         {/each}
       </ul>
+      {#if isCreator}
+        {@const groupId = groupMeta.groupIdHex}
+        <button type="button" class="min-h-[44px] rounded-full border border-outline bg-surface-elevated font-label text-label-md text-on-surface disabled:opacity-50"
+          disabled={sendingInvites || !store.isConnected} onclick={() => resendInvites(groupId)}>
+          {sendingInvites ? 'Resending…' : 'Resend invitations'}
+        </button>
+        <p role="status" class="font-body text-body-sm text-on-surface-muted">
+          {!store.isConnected ? 'Waiting for connection…' : inviteGroupId === groupId && inviteStatus ? inviteStatus : 'Use this if a member can’t see the group.'}
+        </p>
+      {/if}
     </section>
 
     <section aria-label="Shared Encrypted Media" class="flex flex-col gap-sm">

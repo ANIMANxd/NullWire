@@ -26,7 +26,7 @@
   });
 
   const users = $derived(store.groupableUsers);
-  const canCreate = $derived(name.trim().length > 0 && selected.size > 0 && !busy);
+  const canCreate = $derived(name.trim().length > 0 && selected.size > 0 && store.isConnected && !busy);
 
   function toggle(userIdHex: string): void {
     const next = new Set(selected);
@@ -60,11 +60,11 @@
     aria-label="Create group"
   >
     <form
-      class="flex max-h-[94dvh] w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg md:max-w-[28rem] md:rounded-xl"
+      class="flex max-h-[min(94dvh,calc(100dvh-env(safe-area-inset-top)))] [&>*]:shrink-0 w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg md:max-w-[28rem] md:rounded-xl"
       style="padding-bottom: max(env(safe-area-inset-bottom), 16px)"
       onsubmit={submit}
     >
-      <header class="flex items-center justify-between gap-sm">
+      <header class="sticky -top-lg z-10 -my-lg flex items-center bg-surface py-lg justify-between gap-sm">
         <div class="flex flex-col gap-xs">
           <h2 class="font-headline text-headline-lg text-on-surface">Create group</h2>
           <span class="font-body text-body-sm text-on-surface-muted">
@@ -130,7 +130,9 @@
         </span>
       </div>
 
-      {#if error !== null}
+      {#if !store.isConnected}
+        <p role="status" class="font-body text-body-sm text-on-surface-muted">Waiting for a connection to send invitations…</p>
+      {:else if error !== null}
         <p role="alert" class="font-body text-body-sm text-danger">{error}</p>
       {/if}
 

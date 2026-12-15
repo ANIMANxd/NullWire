@@ -647,3 +647,48 @@ Send button now has `onpointerdown` + `onmousedown` `preventDefault` (tap never 
 - Built `client/dist`, completed `wrangler login` (OAuth in the operator's browser), generated a fresh VAPID pair + invite secret into a local temp secrets file (values never printed in chat), pushed `NULLWIRE_INVITE_SECRET` / `NULLWIRE_VAPID_PUBLIC_KEY` / `NULLWIRE_VAPID_PRIVATE_KEY` / `NULLWIRE_VAPID_SUBJECT=mailto:ops@nullwire.local` via `wrangler secret put`, and deployed: **https://nullwire-relay.aniruddha05bhide321.workers.dev** (Worker `nullwire-relay`, DO `NullWireRelay` SQLite, Static Assets; final version `aeaeb476-…` after setting `preview_urls: false`).
 - Live verification against production: `GET /healthz` → `{"ok":true}`; `GET /api/push-config` → `enabled:true` with the exact public key from the local secrets file; `/` serves the PWA (200, NullWire title); `/ws` upgrade → `101 Switching Protocols` with the AUTH_CHALLENGE frame arriving (CF-RAY …-BLR, APAC placement); deployed onboarding renders with the relay field prefilled `wss://nullwire-relay.aniruddha05bhide321.workers.dev/ws`.
 - A first 24h invite token was minted with `pnpm --filter relay-cf invite` for the operator to onboard friends (single-use). Metered.ca TURN secrets were intentionally not set yet (STUN-only until the operator adds a free Metered account + `wrangler secret put` + redeploy).
+
+## Mobile and desktop UX fixes (2026-12-15)
+
+- First pass also added a clear-search action for unmatched chats, kept sheet controls reachable on short screens, improved keyboard shortcuts and text input during IME composition, and clarified muted microphone, disabled camera and audio output controls.
+
+- Updated client/index.html, src/app.css and UI components for onboarding, search, navigation, settings, group creation, contact cards, conversation details, chat, voice recording and calls. Restored the 1200px desktop breakpoint, added desktop call history, kept controls accessible on small screens and guarded camera/mic cleanup.
+- Updated chatStore.svelte.ts and its pagination test to discard stale loads after navigation. Mobile Back clears the active chat for unread tracking. Text drafts stay in memory per chat during the session.
+- Verified Go vet and race tests (8 packages), pnpm typecheck (0 errors or warnings), tests (277/277), and production PWA build. Temporary headless Chrome checks used synthetic data for navigation, draft restoration and responsive layout at 320–1440px. Physical iOS/Android keyboard, camera and live two-device calls remain unverified.
+
+## Chat keyboard and latest message follow-up (2026-12-15)
+
+- Reproduced a clipped composer and incorrect initial scroll position in long chats. In client/src/ui/App.svelte the shell now tracks visual viewport height and vertical offset during keyboard resizing and panning. The existing dynamic viewport sizing remains the fallback.
+- In client/src/ui/ChatView.svelte the first page opens at the newest message. Offscreen rows reserve estimated space. The chat tracks changes to both the message list and the available pane so late media layout and multiline input keep the bottom visible while the reader is near it.
+- Temporary Chromium checks at 375px and 1366px passed for opening 30 messages, simulated keyboard movement, multiline input, viewport restoration, delayed row growth, reading older messages, pagination and jumping back to latest. Physical phone keyboards remain unverified.
+- Go vet and race tests passed for all 8 packages. Client type check passed with zero errors or warnings, all 277 tests passed and the production PWA built successfully.
+
+## Chrome extension chat verification (2026-12-15)
+
+- Used OpenCode Browse 0.4.0 with Chrome and synthetic local conversations. Reproduced 44px of composer clipping at 640x218 with a reply and six-line draft. Updated client/src/ui/ChatView.svelte to limit draft height to the available chat area, scroll long text, and compact the header and reply preview in short windows. Shortened the placeholder and status at narrow widths.
+- Chrome retest showed no composer clipping and 12px below the newest bubble at 640x218 and 320x500. Checked switching chats, sending, restoring portrait height, inspecting a conversation and opening/closing a simulated call. Screen resizing simulated keyboard space. No physical phone or live call was used.
+- Client type check had zero errors or warnings, 277/277 tests passed, production build passed, Go vet and race tests passed across 8 packages.
+
+## Production release (2026-12-15)
+
+- Deployed the tested mobile and desktop UI to nullwire-relay.aniruddha05bhide321.workers.dev with Wrangler --keep-vars. Version 7baeef29-17f0-45bb-be8c-ad68e3204baa replaces aeaeb476-1bb6-4ef3-8e65-5e029414b395.
+- Cloudflare relay type check and 85/85 tests passed in addition to the client and Go checks above. Verified HTTP 200 and byte-for-byte matches for the live HTML, JS, CSS, service worker, registration script and manifest. Relay health, push enabled and WebSocket authentication challenge confirmed. Installed mobile PWA verification remains pending.
+
+## Relay readiness and send controls (2026-12-15)
+
+- Updated wsClient.ts, chatStore.svelte.ts and the chat, call, settings and shell components. After authentication the client uploads prekeys, checks the encrypted outbox and waits for a matching pong before enabling sends. Push registration runs independently. Resuming checks the socket again and missed heartbeats trigger reconnect.
+- Show connecting/offline feedback and a 3.5-second "Connected. You can chat now." notice. Keep typing enabled while sending is paused. Drafts and staged files require explicit send after reconnect. Pending voice clips remain in the open chat.
+- Client type check clean, 280/280 tests passed including new readiness cases and the real Go relay integration. Production build, Go vet and race tests passed. Synthetic Chrome checks at 320px and 1366px covered paused sends, draft retention, attachment staging, notice expiry and a single send.
+- Deployed version 08074b8d-dd17-43a4-9547-165423f199db. Verified live HTML, assets, manifest, worker and registration script against the build, relay health, push enabled and WebSocket challenge. Authenticated production exchanges on an installed phone remain unverified.
+
+## Clickable contact links and PWA handoff (2026-12-15)
+
+- Updated contactCard.ts, chatStore.svelte.ts, AddFriend.svelte, App.svelte, Onboarding.svelte and manifest.webmanifest. Copy link and Share link now produce HTTPS fragment URLs, retaining the original QR, legacy paste and invite flows. Links import contacts locally, open chats on launch or hash changes, and preserve existing names and verification. The pending URL survives setup and is removed from the address bar after processing.
+- Added contact-card and vault tests for HTTPS parsing, malformed links, own cards, invalid signatures and repeat visits. All 282 client tests passed. Type check clean, PWA build successful, Go vet and race tests passed.
+- Production Chrome checks found a second tab could hit ERR_OPFS_HANDLE before the vault lock check. Added early same-origin BroadcastChannel handoff and a busy-vault fallback. Deployed 69520ec5-41b3-4632-a4d9-c24b0e157820 and verified live assets, health, push availability and WS challenge. On that build two isolated Chrome profiles with real vaults and mocked clipboard, share and WebSocket tested identical links, onboarding, repeat visits, second-tab handoff and cold launch. Physical OS app routing and native share targets remain device-dependent and untested.
+
+## Missing laptop group invitations (2026-12-15)
+
+- Reproduced a three-member group where an inbound direct contact had a trusted session but no signed user directory. The creator listed the device yet sent zero invitations to it. Updated messaging.ts and vaultService.ts to route invitations, text and media to that exact device, pass signed member directories inside encrypted controls, check pinned identities and handle repeated invitations.
+- Updated chatStore.svelte.ts, CreateGroupModal, ConversationInspector and ChatView. Group creation waits for connectivity. Opening an affected group as creator retries device-ID invitations once per session. Resend invitations uses the current signed membership and preserves the group ID. Prior messages are not replayed.
+- groupMultiDevice.test.ts now covers the missed invitation, recovery, creator restriction, replies and later directory discovery. All 283 client tests passed, type check clean, PWA built, Go vet and race tests passed. Deployed 727acfc1-5558-4948-9567-9ef2398c0049. Live app, vault worker, service worker and manifest matched the build. Health, push config and WebSocket challenge passed. Actual private group recovery on the user's devices remains unverified. A member without a route to a device-only contact may need a reply from that contact or a card exchange first.

@@ -162,10 +162,39 @@ export function encodeContactCard(card: ContactCard): string {
   return name ? `${base}/${utf8ToBase64Url(name)}` : base;
 }
 
-/** Parse a deep link, JSON object, or separator-joined hex triple. */
+// A URL fragment stays on the client. Keep the canonical card unchanged
+// for QR readers and never include the relay URL, invite token or query.
+const CARD_PREFIX = 'nullwire://contact/';
+export const CONTACT_FRAGMENT = '#contact/';
+
+export function contactLink(card: string, origin: string): string {
+  const url = new URL('/', origin);
+  if (!card.startsWith(CARD_PREFIX) || !isWebOrigin(url)) throw new Error('Cannot create a contact link here.');
+  url.hash = CONTACT_FRAGMENT + card.slice(CARD_PREFIX.length);
+  return url.href;
+}
+
+function isWebOrigin(url: URL): boolean {
+  return !url.username && !url.password && (url.protocol === 'https:' ||
+    (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)));
+}
+
+export function cardFromLink(link: string): string {
+  if (link.length > 24000) throw new Error('Contact link is too long.');
+  const url = new URL(link);
+  if (!isWebOrigin(url) || url.pathname !== '/' || !url.hash.startsWith(CONTACT_FRAGMENT)) {
+    throw new Error('Invalid NullWire contact link.');
+  }
+  const value = url.hash.slice(CONTACT_FRAGMENT.length);
+  if (!/^v[12]\/[A-Za-z0-9_/-]+$/.test(value)) throw new Error('Invalid NullWire contact link.');
+  return CARD_PREFIX + value;
+}
+
+/** Parse a web link, deep link, JSON object, or separator-joined hex triple. */
 export function parseContactCard(text: string): ContactCard {
-  const trimmed = text.trim();
-  if (trimmed.length === 0 || trimmed.length > 16384) {
+  const input = text.trim();
+  const trimmed = /^https?:\/\//i.test(input) ? cardFromLink(input) : input;
+  if (trimmed.length === 0 || trimmed.length > 22000) {
     throw new Error('contact card: empty or oversized input');
   }
 
@@ -217,7 +246,7 @@ export function parseContactCard(text: string): ContactCard {
     } catch {
       throw new Error('contact card: malformed v2 link');
     }
-    if (obj['version'] !== 2) throw new Error('contact card: malformed v2 link');
+    if (!obj || obj['version'] !== 2) throw new Error('contact card: malformed v2 link');
     return parseV2Object(obj);
   }
 

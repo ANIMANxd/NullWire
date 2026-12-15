@@ -30,14 +30,14 @@
 
 <div class="relative flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden bg-surface text-on-surface md:bg-surface-sidebar">
   <!-- Top app bar (56px) + safe area: compact so nothing overlaps in 300px -->
-  <header class="shrink-0 border-b border-outline bg-surface px-md md:border-outline-desktop md:bg-surface-sidebar" style="padding-top: env(safe-area-inset-top)">
+  <header class="shrink-0 border-b border-outline bg-surface px-md md:border-outline-desktop md:bg-surface-sidebar" style="padding-top: var(--chat-top-inset, env(safe-area-inset-top))">
     <div class="flex h-14 items-center justify-between gap-1.5">
       <div class="flex min-w-0 items-center gap-1.5">
         <h1 class="shrink-0 font-headline text-headline-lg tracking-tight whitespace-nowrap text-on-surface">NullWire</h1>
         <RelayStatusPill
           compact
           connected={store.isConnected}
-          connecting={store.connection === 'connecting' || store.connection === 'authenticating'}
+          connecting={store.isConnecting}
           rttMs={store.rttMs}
         />
       </div>
@@ -87,8 +87,17 @@
   </section>
 
   <!-- Conversation rows -->
-  <section aria-label="Encrypted conversations" class="min-h-0 flex-1 overflow-y-auto">
-    {#if visible.length === 0}
+  <section aria-label="Encrypted conversations" class="min-h-0 flex-1 overflow-y-auto pb-20 md:pb-0">
+    {#if visible.length === 0 && query.trim()}
+      <div class="flex flex-col items-center gap-sm px-lg py-xl text-center">
+        <p role="status" class="font-title text-title-md">No matching chats</p>
+        <button type="button" class="min-h-11 px-md text-primary"
+          onclick={() => {
+            query = '';
+            document.getElementById('conversation-search')?.focus();
+          }}>Clear search</button>
+      </div>
+    {:else if visible.length === 0}
       <div class="flex flex-col items-center gap-md px-lg py-2xl text-center">
         <Icon name="lock" size={28} class="text-on-surface-muted" />
         <p class="font-title text-title-md text-on-surface">No conversations yet</p>
@@ -167,11 +176,15 @@
   <footer class="hidden shrink-0 items-center gap-xs border-t border-outline-desktop bg-surface-sidebar px-md py-md md:flex">
     <Icon name="lock" size={14} class="shrink-0 text-primary" />
     <span class="min-w-0 flex-1 truncate font-mono text-mono-sm whitespace-nowrap text-on-surface-muted">
-      Zero-disk • Encrypted locally
+      Encrypted locally
     </span>
+    <button type="button" onclick={() => onTab('calls')} aria-label="Recent calls"
+      class="inline-flex h-10 items-center gap-xs rounded-full px-sm font-label text-label-md hover:bg-surface-card">
+      <Icon name="phone" size={16} /> Calls
+    </button>
   </footer>
 
-  <!-- Mobile FAB (compose = add friend, no contact yet) -->
+  {#if visible.length > 0}
   <button
     type="button"
     aria-label="Add friend to start a conversation"
@@ -181,13 +194,13 @@
     <Icon name="compose" size={24} />
   </button>
 
-  <!-- Mobile bottom tabs: Chats | Calls | Vault -->
+  {/if}
   <nav aria-label="Primary navigation" class="shrink-0 border-t border-outline bg-surface md:hidden" style="padding-bottom: env(safe-area-inset-bottom)">
-    <div role="tablist" aria-label="Primary sections" class="grid h-14 grid-cols-3">
+    <div class="grid h-14 grid-cols-3">
       <button
         type="button"
-        role="tab"
-        aria-selected="true"
+        aria-current="page"
+        onclick={() => { query = ''; document.getElementById('conversation-search')?.blur(); }}
         class="flex flex-col items-center justify-center gap-0.5 text-primary"
       >
         <Icon name="chats" size={20} filled />
@@ -195,8 +208,6 @@
       </button>
       <button
         type="button"
-        role="tab"
-        aria-selected="false"
         onclick={() => onTab('calls')}
         class="flex flex-col items-center justify-center gap-0.5 text-on-surface-muted transition-colors hover:text-on-surface"
       >
@@ -205,8 +216,6 @@
       </button>
       <button
         type="button"
-        role="tab"
-        aria-selected="false"
         onclick={() => onTab('vault')}
         class="flex flex-col items-center justify-center gap-0.5 text-on-surface-muted transition-colors hover:text-on-surface"
       >

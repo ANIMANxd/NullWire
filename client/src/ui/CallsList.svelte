@@ -44,17 +44,17 @@
 
 <section aria-label="Recent calls" class="flex min-h-0 flex-1 flex-col gap-sm overflow-y-auto">
   {#if store.callLogs.length === 0}
-    <div class="flex flex-col items-center gap-md rounded-md border border-outline bg-surface-elevated px-md py-xl text-center">
+    <div class="flex flex-col items-center gap-sm rounded-md border border-outline bg-surface-elevated px-md py-xl text-center">
       <Icon name="phone" size={24} class="text-on-surface-muted" />
       <p class="font-title text-title-md text-on-surface">No calls yet</p>
       <p class="max-w-[260px] font-body text-body-sm text-on-surface-muted">
-        Voice and video calls you make or receive will appear here.
+        Open a chat and tap the phone or camera to start a call.
       </p>
     </div>
   {:else}
     <ul class="flex flex-col gap-sm">
       {#each store.callLogs as log (log.id)}
-        <li class="flex items-center gap-md rounded-md border border-outline bg-surface-elevated p-md">
+        <li class="flex items-center gap-sm rounded-md border border-outline bg-surface-elevated p-md">
           <span
             class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-outline bg-surface-card {outcomeClass(log)}"
             role="img"
@@ -64,7 +64,7 @@
           </span>
           <span class="flex min-w-0 flex-1 flex-col gap-xs">
             <span class="truncate font-title text-title-md text-on-surface">{log.title}</span>
-            <span class="truncate font-mono text-mono-sm text-on-surface-muted tabular-nums">
+            <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">
               {log.direction === 'incoming' ? 'Incoming' : 'Outgoing'} • {outcomeLabel(log)} • {formatChatTime(log.createdAt)}
             </span>
           </span>
@@ -72,16 +72,20 @@
             <button
               type="button"
               aria-label="Call {log.title} by voice"
+              disabled={!store.isConnected}
+              class:opacity-50={!store.isConnected}
               onclick={() => callBack(log, false)}
-              class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-outline bg-surface-card text-primary transition-colors hover:bg-surface-active-row active:scale-95"
+              class="inline-flex h-11 w-11 items-center justify-center rounded-full border border-outline bg-surface-card text-primary transition-colors hover:bg-surface-active-row active:scale-95"
             >
               <Icon name="phone" size={17} />
             </button>
             <button
               type="button"
               aria-label="Call {log.title} by video"
+              disabled={!store.isConnected}
+              class:opacity-50={!store.isConnected}
               onclick={() => callBack(log, true)}
-              class="inline-flex h-9 w-9 items-center justify-center rounded-full border border-outline bg-surface-card text-primary transition-colors hover:bg-surface-active-row active:scale-95"
+              class="inline-flex h-11 w-11 items-center justify-center rounded-full border border-outline bg-surface-card text-primary transition-colors hover:bg-surface-active-row active:scale-95"
             >
               <Icon name="video" size={17} />
             </button>

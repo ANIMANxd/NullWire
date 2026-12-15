@@ -3,6 +3,7 @@
 @import "@fontsource-variable/jetbrains-mono";
 
 @theme {
+  --breakpoint-xl: 75rem;
   /* === Colors (Exact Stitch NullWire Tokens) === */
   --color-primary: #22C55E;
   --color-on-primary: #090A0C;
@@ -125,6 +126,11 @@
     overscroll-behavior: none;
   }
 
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
+
   .font-mono {
     font-variant-numeric: tabular-nums;
   }
@@ -152,6 +158,13 @@
 
   *::-webkit-scrollbar-thumb:hover {
     background-color: #2d333d;
+  }
+}
+
+/* Keep Safari from zooming into compact fields and cropping the composer. */
+@media (pointer: coarse) {
+  input:not([type="checkbox"], [type="radio"]), textarea, select {
+    font-size: 16px;
   }
 }
 

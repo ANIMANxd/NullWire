@@ -39,8 +39,7 @@
     if (call === null) return '';
     const transport = call.usingTurn === null ? 'CONNECTING' : call.usingTurn ? 'TURN' : 'P2P';
     const rtt = call.rttMs !== null ? `${call.rttMs}ms` : '--ms';
-    const res = call.video ? '480p' : 'VOICE';
-    return `${transport} • ${rtt} • ${res}`;
+    return call.rttMs === null ? transport : `${transport} • ${rtt}`;
   });
 
   $effect(() => {
@@ -71,7 +70,7 @@
   $effect(() => {
     const el = remoteVideoEl as (HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> }) | null;
     const deviceId = call?.audioOutputId ?? '';
-    if (el !== null && typeof el.setSinkId === 'function' && deviceId.length > 0) {
+    if (el !== null && typeof el.setSinkId === 'function' && el.sinkId !== deviceId) {
       void el.setSinkId(deviceId).catch(() => undefined);
     }
   });
@@ -82,17 +81,17 @@
 
 {#if call !== null && call.state === 'incoming-ringing'}
   <div
-    class="fixed inset-0 z-[60] flex items-center justify-center p-md"
+    class="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto p-md"
     style="background: rgba(0,0,0,0.65)"
     role="dialog"
     aria-modal="true"
     aria-label="Incoming encrypted call"
   >
-    <section class="flex w-full max-w-[340px] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
+    <section class="my-auto flex w-full max-w-[340px] [overflow-wrap:anywhere] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
       <div class="flex h-20 w-20 items-center justify-center rounded-full border border-outline bg-surface-card" role="img" aria-label="{displayName} avatar">
         <span class="font-headline text-headline-lg text-on-surface">{initialsOf(displayName)}</span>
       </div>
-      <div class="flex flex-col gap-xs">
+      <div class="flex max-w-full flex-col gap-xs">
         <h2 class="truncate font-title text-title-md text-on-surface">{displayName}</h2>
         <span class="font-mono text-mono-sm tracking-wider text-on-surface-muted tabular-nums">
           ENCRYPTED {call.video ? 'VIDEO' : 'VOICE'} CALL
@@ -103,8 +102,7 @@
           type="button"
           aria-label="Decline call"
           onclick={() => store.declineCall()}
-          class="inline-flex items-center justify-center rounded-full bg-danger text-on-danger active:scale-95"
-          style="width: 52px; height: 52px;"
+          class="inline-flex items-center justify-center rounded-full bg-danger text-on-danger active:scale-95 h-11 w-11 sm:h-[52px] sm:w-[52px]"
         >
           <span class="inline-flex" style="transform: rotate(135deg)"><Icon name="phone" size={22} /></span>
         </button>
@@ -112,8 +110,7 @@
           type="button"
           aria-label="Accept voice call"
           onclick={() => void store.acceptCall(false)}
-          class="inline-flex items-center justify-center rounded-full bg-primary text-on-primary active:scale-95"
-          style="width: 52px; height: 52px;"
+          class="inline-flex items-center justify-center rounded-full bg-primary text-on-primary active:scale-95 h-11 w-11 sm:h-[52px] sm:w-[52px]"
         >
           <Icon name="phone" size={22} />
         </button>
@@ -121,8 +118,7 @@
           type="button"
           aria-label="Accept video call"
           onclick={() => void store.acceptCall(true)}
-          class="inline-flex items-center justify-center rounded-full bg-primary-container text-primary active:scale-95"
-          style="width: 52px; height: 52px;"
+          class="inline-flex items-center justify-center rounded-full bg-primary-container text-primary active:scale-95 h-11 w-11 sm:h-[52px] sm:w-[52px]"
         >
           <Icon name="video" size={22} />
         </button>
@@ -131,17 +127,17 @@
   </div>
 {:else if call !== null && call.state === 'ended'}
   <div
-    class="fixed inset-0 z-[60] flex items-center justify-center p-md"
+    class="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto p-md"
     style="background: rgba(0,0,0,0.65)"
     role="dialog"
     aria-modal="true"
     aria-label="Call ended"
   >
-    <section class="flex w-full max-w-[340px] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
+    <section class="my-auto flex w-full max-w-[340px] [overflow-wrap:anywhere] flex-col items-center gap-md rounded-xl border border-outline bg-surface-elevated p-xl text-center">
       <div class="flex h-16 w-16 items-center justify-center rounded-full border border-outline bg-surface-card">
         <Icon name="phone" size={26} class="text-on-surface-muted" />
       </div>
-      <div class="flex flex-col gap-xs">
+      <div class="flex max-w-full flex-col gap-xs">
         <h2 class="font-title text-title-md text-on-surface">Call ended</h2>
         <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">
           {displayName} • {timerText}{call.failureReason ? ` • ${call.failureReason}` : call.endReason !== null ? ` • ${call.endReason}` : ''}
@@ -178,20 +174,20 @@
         <div class="mb-md flex h-28 w-28 items-center justify-center rounded-full border border-outline bg-surface-card">
           <span class="font-headline text-headline-lg text-on-surface-muted">{initialsOf(displayName)}</span>
         </div>
-        <span class="font-title text-title-md text-on-surface">{displayName}</span>
-        <span class="mt-xs font-mono text-mono-sm text-on-surface-muted tabular-nums">Direct WebRTC stream</span>
+        <span class="max-w-full truncate px-lg font-title text-title-md text-on-surface">{displayName}</span>
+        <span class="mt-xs font-mono text-mono-sm text-on-surface-muted tabular-nums">Encrypted voice call</span>
       </div>
       <audio bind:this={remoteVideoEl} autoplay aria-label="Remote audio"></audio>
     {/if}
 
     <!-- Top status + PiP -->
-    <div class="relative z-10 flex flex-col gap-md">
+    <div class="relative z-10 flex flex-col gap-sm">
       <header class="flex items-center justify-between gap-sm">
         <div class="inline-flex min-w-0 items-center gap-xs rounded-full border border-outline bg-surface px-md py-xs" style="opacity: 0.92">
           <Icon name="lock" size={14} class="shrink-0 text-primary" />
           <span class="truncate font-label text-label-sm whitespace-nowrap text-on-surface">E2EE • {displayName}</span>
           <span class="text-outline" aria-hidden="true">|</span>
-          <span class="font-mono text-mono-sm whitespace-nowrap text-on-surface-muted tabular-nums">{timerText}</span>
+          <span class="shrink-0 font-mono text-mono-sm whitespace-nowrap text-on-surface-muted tabular-nums">{timerText}</span>
         </div>
         <div class="inline-flex shrink-0 items-center gap-xs rounded-full border border-outline bg-surface px-md py-xs" style="opacity: 0.92">
           <span
@@ -206,7 +202,7 @@
         <div class="flex justify-end">
           <div
             class="relative flex flex-col items-center justify-center overflow-hidden rounded-lg border border-outline-pip bg-surface-card"
-            style="width: 96px; height: 136px;"
+            style="height: min(136px, 26dvh); aspect-ratio: 12/17;"
             aria-label="Your camera preview"
           >
             {#if call.cameraOff}
@@ -229,47 +225,51 @@
     </div>
 
     <!-- Bottom control dock -->
-    <footer class="relative z-10 flex justify-center pb-sm">
-      <div role="toolbar" aria-label="Call controls" class="inline-flex flex-wrap items-center justify-center gap-sm rounded-full border border-outline bg-surface-elevated p-sm">
+    <footer class="relative z-10 flex shrink-0 justify-center">
+      <div role="toolbar" aria-label="Call controls" class="inline-flex items-center justify-center gap-sm rounded-full border border-outline bg-surface-elevated p-sm">
         <button
           type="button"
           aria-label={call.muted ? 'Unmute microphone' : 'Mute microphone'}
           aria-pressed={call.muted}
           onclick={() => store.toggleCallMute()}
-          class="{dockButton} {call.muted ? 'text-danger' : ''}"
-          style="width: 52px; height: 52px;"
+          class="{dockButton} relative h-11 w-11 sm:h-[52px] sm:w-[52px]"
         >
-          <Icon name="mic" size={22} />
+          <Icon name="mic" size={22} class={call.muted ? 'text-danger' : 'text-on-surface'} />
+          {#if call.muted}
+            <span aria-hidden="true" class="absolute h-0.5 w-7 rotate-45 bg-danger"></span>
+          {/if}
         </button>
         <button
           type="button"
           aria-label={call.cameraOff ? 'Turn camera on' : 'Turn camera off'}
           aria-pressed={!call.cameraOff}
           onclick={() => store.toggleCallCamera()}
-          class="inline-flex items-center justify-center rounded-full border transition-colors duration-state-change ease-state-change active:scale-95 {call.cameraOff
+          class="relative inline-flex items-center justify-center rounded-full border transition-colors duration-state-change ease-state-change active:scale-95 {call.cameraOff
             ? 'border-outline bg-surface-card text-on-surface'
-            : 'border-outline-outgoing bg-primary-container text-primary'}"
-          style="width: 52px; height: 52px;"
+            : 'border-outline-outgoing bg-primary-container text-primary'} h-11 w-11 sm:h-[52px] sm:w-[52px]"
         >
           <Icon name="video" size={22} filled={!call.cameraOff} />
+          {#if call.cameraOff}
+            <span aria-hidden="true" class="absolute h-0.5 w-7 rotate-45 bg-on-surface"></span>
+          {/if}
         </button>
-        {#if call.video}
+        {#if call.video && !call.cameraOff}
           <button
             type="button"
             aria-label="Flip front or back camera"
             onclick={() => store.flipCallCamera()}
-            class="{dockButton}"
-            style="width: 52px; height: 52px;"
+            class="{dockButton} h-11 w-11 sm:h-[52px] sm:w-[52px]"
           >
             <Icon name="flip" size={22} />
           </button>
         {/if}
-        <label class="inline-flex h-[52px] items-center gap-xs rounded-full border border-outline bg-surface-card px-md text-on-surface">
+        {#if remoteVideoEl && typeof remoteVideoEl.setSinkId === 'function' && store.audioOutputs.length > 0}
+        <label class="relative inline-flex h-11 w-11 items-center justify-center gap-xs rounded-full border border-outline bg-surface-card text-on-surface focus-within:border-primary sm:h-[52px] sm:w-auto sm:px-md">
           <span class="sr-only">Audio output device</span>
           <Icon name="volume" size={20} class="shrink-0" />
           <select
             aria-label="Audio output device"
-            class="max-w-[130px] bg-transparent font-label text-label-sm text-on-surface focus:outline-none"
+            class="absolute inset-0 w-full max-w-[130px] bg-surface-card font-label text-label-sm text-on-surface opacity-0 sm:static sm:w-auto sm:opacity-100"
             value={call.audioOutputId}
             onchange={(e) => store.setCallAudioOutput((e.currentTarget as HTMLSelectElement).value)}
           >
@@ -279,12 +279,12 @@
             {/each}
           </select>
         </label>
+        {/if}
         <button
           type="button"
           aria-label="End encrypted call"
           onclick={() => store.endActiveCall()}
-          class="inline-flex items-center justify-center rounded-full bg-danger text-on-danger transition-transform duration-state-change ease-state-change active:scale-95"
-          style="width: 52px; height: 52px;"
+          class="inline-flex items-center justify-center rounded-full bg-danger text-on-danger transition-transform duration-state-change ease-state-change active:scale-95 h-11 w-11 sm:h-[52px] sm:w-[52px]"
         >
           <span class="inline-flex" style="transform: rotate(135deg)"><Icon name="phone" size={22} /></span>
         </button>

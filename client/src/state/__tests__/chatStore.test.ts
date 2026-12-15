@@ -7,7 +7,7 @@ import type { WsSocketLike } from '../../transport/wsClient';
 import { VaultClient, type VaultPort } from '../../workers/vaultClient';
 import { VaultService } from '../../workers/vaultService';
 import { ChatStore, mapCallOutcome, vaultErrorCodeFor } from '../chatStore.svelte';
-import { encodeContactCard, parseContactCard } from '../contactCard';
+import { contactLink, encodeContactCard, parseContactCard } from '../contactCard';
 
 /** Direct VaultService port (no real Worker needed in Node tests). */
 class ServicePort implements VaultPort {
@@ -100,6 +100,43 @@ describe('ChatStore onboarding + pagination', () => {
     await service.close();
   });
 
+  it('adds a signed shared contact and reopens it without resetting a local name or trust', async () => {
+    const alice = await makeVaultClient('a1'.repeat(32));
+    const bob = await makeVaultClient('b2'.repeat(32));
+    const setup = async (vault: VaultClient, displayName: string) => {
+      const store = new ChatStore({ vault, vaultInitialized: true, listenWakeEvents: false, socketFactory: () => new FakeSocket() });
+      await store.boot();
+      await store.completeOnboarding({ displayName, serverUrl: '127.0.0.1:9999', inviteTokenHex: '' });
+      return store;
+    };
+    const sender = await setup(alice.client, 'Alice');
+    const recipient = await setup(bob.client, 'Bob');
+    try {
+      const link = contactLink(sender.ownContactCard(), 'https://example.test');
+      await expect(sender.openContactLink(link)).rejects.toThrow('own contact');
+      const bad = parseContactCard(link);
+      bad.devices![0]!.signatureHex = '00'.repeat(64);
+      await expect(recipient.openContactLink(contactLink(encodeContactCard(bad), 'https://example.test'))).rejects.toThrow();
+      expect(recipient.conversations).toHaveLength(0);
+      await recipient.openContactLink(link);
+      expect(recipient.activeConversation?.title).toBe('Alice');
+      expect(recipient.activeConversation?.verified).toBe(false);
+      await recipient.renameActiveContact('Ali');
+      await recipient.setActiveVerified(true);
+      recipient.backToList();
+      await recipient.openContactLink(link);
+      expect(recipient.conversations).toHaveLength(1);
+      expect(recipient.activeConversation?.title).toBe('Ali');
+      expect(recipient.activeConversation?.verified).toBe(true);
+      expect(recipient.messages).toHaveLength(0);
+    } finally {
+      sender.close();
+      recipient.close();
+      await alice.service.close();
+      await bob.service.close();
+    }
+  });
+
   it('cursor pagination: 65 messages load 30 + 30 + 5 with no duplicates', async () => {
     const { client, service } = await makeVaultClient('a1'.repeat(32));
     const bob = await makeVaultClient('b2'.repeat(32));
@@ -145,6 +182,13 @@ describe('ChatStore onboarding + pagination', () => {
     expect(store.messages).toHaveLength(30);
     expect(store.messages[0]?.text).toBe('msg-35');
     expect(store.messages[29]?.text).toBe('msg-64');
+
+    // The socket is still connecting. No failed optimistic bubble or
+    // queued delivery should be created for an unsubmitted draft.
+    expect(store.isConnected).toBe(false);
+    await store.sendText('still typing');
+    expect(store.messages).toHaveLength(30);
+    expect(await client.listOutbox()).toHaveLength(0);
     expect(store.hasMoreOlder).toBe(true);
 
     await store.loadOlder();
@@ -156,6 +200,13 @@ describe('ChatStore onboarding + pagination', () => {
     expect(store.messages[0]?.text).toBe('msg-0');
     expect(store.hasMoreOlder).toBe(false);
     expect(new Set(store.messages.map((m) => m.id)).size).toBe(65);
+
+    const pending = store.selectConversation(peerId);
+    store.backToList();
+    await pending;
+    expect(store.activeConversationId).toBeNull();
+    expect(store.messages).toHaveLength(0);
+    expect(store.activeSafetyDigits).toBeNull();
 
     store.close();
     await service.close();

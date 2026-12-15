@@ -147,6 +147,7 @@ interface PendingRtcConfig {
 }
 
 interface PendingPing {
+  cancel: () => void;
   atMs: number;
   resolve?: (rttMs: number) => void;
 }
@@ -180,6 +181,10 @@ export class WsClient {
   lastRttMs: number | null = null;
 
   onStateChange: ((state: ConnectionState) => void) | null = null;
+  // Authentication permits protocol traffic. Chat also needs a completed
+  // outbox pass and a round trip on this exact socket.
+  onChatReady: ((ready: boolean) => void) | null = null;
+  private chatReady = false;
   onRtt: ((rttMs: number) => void) | null = null;
   onDeliver: ((event: DeliverEvent) => Promise<DeliverResult>) | null = null;
   onMessageAck: ((ackedMsgId: Uint8Array, status: 'DELIVERED' | 'REJECTED') => void | Promise<void>) | null = null;
@@ -268,8 +273,8 @@ export class WsClient {
     try {
       socket = this.socketFactory(this.url);
     } catch {
-      this.onTransportError?.('relay unreachable');
-      this.scheduleReconnect();
+      this.setState('closed');
+      if (this.autoReconnect) this.scheduleReconnect();
       return;
     }
     try {
@@ -291,24 +296,30 @@ export class WsClient {
       if (this.socket !== socket) return;
       // The close event that follows drives reconnect; no payload logging.
     };
-    socket.onclose = () => {
-      if (this.socket !== socket) return;
-      this.socket = null;
-      this.stopHeartbeat();
-      this.failPendingFetches(new Error('connection closed'));
-      if (this.state !== 'closed') {
-        this.setState('closed');
-      }
-      if (!this.intentionalClose && this.autoReconnect) {
-        this.scheduleReconnect();
-      }
-    };
-    // Note: failure to open surfaces via onclose in browsers/Node.
+    socket.onclose = () => this.disconnect(socket);
+  }
+
+  // Invalidate readiness immediately, even when the browser takes time
+  // to finish closing a dead connection.
+  private disconnect(socket: WsSocketLike): void {
+    if (this.socket !== socket) return;
+    this.socket = null;
+    this.stopHeartbeat();
+    this.failPendingFetches(new Error('connection closed'));
+    this.setState('closed');
+    if (!this.intentionalClose && this.autoReconnect) this.scheduleReconnect();
+    if (socket.readyState !== 3) socket.close();
   }
 
   /** Immediate (re)connect attempt — used by online/visibility wakeups. */
   wake(): void {
     if (this.intentionalClose || this.url.length === 0) {
+      return;
+    }
+    if (this.state === 'connected' && this.chatReady && this.socket) {
+      this.chatReady = false;
+      this.onChatReady?.(false);
+      void this.checkRelay(this.socket, true);
       return;
     }
     if (this.state === 'connected' || this.state === 'authenticating') {
@@ -368,6 +379,7 @@ export class WsClient {
       return false;
     }
     try {
+      if (this.socket.readyState !== undefined && this.socket.readyState !== 1) return false;
       this.socket.send(bytes);
       return true;
     } catch {
@@ -384,7 +396,8 @@ export class WsClient {
    * offline) resolves false and never disturbs the connection.
    */
   async registerCurrentPushSubscription(): Promise<boolean> {
-    if (this.getPushSubscription === undefined) return false;
+    const socket = this.socket;
+    if (!socket || this.getPushSubscription === undefined) return false;
     try {
       // Bounded wait: this runs inside AUTH_OK handling, so a getter
       // stuck on `serviceWorker.ready` (no SW registered, e.g. in dev)
@@ -400,7 +413,7 @@ export class WsClient {
       const payload = await Promise.race([handled, timeout]).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
       });
-      if (payload === null) return false;
+      if (payload === null || socket !== this.socket) return false;
       const frame = this.makeFrame(
         FrameType.PushRegister,
         ZERO_DEVICE_ID,
@@ -531,6 +544,10 @@ export class WsClient {
         reject(new Error('ping timed out'));
       }, timeoutMs);
       this.pendingPings.set(msgIdHex, {
+        cancel: () => {
+          clearTimeout(timer);
+          reject(new Error('connection closed'));
+        },
         atMs: this.now(),
         resolve: (rtt) => {
           clearTimeout(timer);
@@ -557,6 +574,10 @@ export class WsClient {
 
   private setState(next: ConnectionState): void {
     if (this.state === next) return;
+    if (next !== 'connected') {
+      this.chatReady = false;
+      this.lastRttMs = null;
+    }
     this.state = next;
     this.onStateChange?.(next);
   }
@@ -570,15 +591,20 @@ export class WsClient {
     if (typeof scope.addEventListener !== 'function') {
       return;
     }
+    const onOffline = (): void => {
+      if (this.socket) this.disconnect(this.socket);
+    };
     const onOnline = (): void => this.wake();
     const onVisibility = (): void => {
       if (scope.document?.visibilityState === 'visible') {
         this.wake();
       }
     };
+    scope.addEventListener('offline', onOffline);
     scope.addEventListener('online', onOnline);
     scope.document?.addEventListener?.('visibilitychange', onVisibility);
     this.wakeCleanup = () => {
+      scope.removeEventListener?.('offline', onOffline);
       scope.removeEventListener?.('online', onOnline);
       scope.document?.removeEventListener?.('visibilitychange', onVisibility);
     };
@@ -603,10 +629,24 @@ export class WsClient {
     }, delay);
   }
 
+  private async checkRelay(socket: WsSocketLike, announce: boolean): Promise<void> {
+    try {
+      await this.measureRtt();
+    } catch {
+      // A suspended mobile socket can look open long after it stopped working.
+      this.disconnect(socket);
+      return;
+    }
+    if (socket !== this.socket || this.state !== 'connected' || !announce) return;
+    this.reconnectAttempt = 0;
+    this.chatReady = true;
+    this.onChatReady?.(true);
+  }
+
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
-      void this.measureRtt().catch(() => undefined);
+      if (this.chatReady && this.socket) void this.checkRelay(this.socket, false);
     }, this.heartbeatMs);
   }
 
@@ -628,6 +668,7 @@ export class WsClient {
       pending.reject(error);
     }
     this.pendingRtcConfigs.clear();
+    for (const ping of this.pendingPings.values()) ping.cancel();
     this.pendingPings.clear();
   }
 
@@ -781,6 +822,7 @@ export class WsClient {
   }
 
   private async handleAuthChallenge(frame: Frame): Promise<void> {
+    const socket = this.socket;
     let nonce: Uint8Array;
     try {
       nonce = decodeAuthChallengePayload(frame.payload).nonce;
@@ -792,10 +834,12 @@ export class WsClient {
     try {
       signed = await this.vault.signAuthChallenge(bytesToHex(nonce));
     } catch {
+      if (socket !== this.socket) return;
       this.onTransportError?.('unlock the vault to connect');
       this.socket?.close();
       return;
     }
+    if (socket !== this.socket) return;
     const invite = this.inviteTokenHex !== null && INVITE_TOKEN_RE.test(this.inviteTokenHex)
       ? hexToBytes(this.inviteTokenHex)
       : null;
@@ -822,8 +866,9 @@ export class WsClient {
   }
 
   private async handleAuthOk(): Promise<void> {
+    const socket = this.socket;
+    if (!socket || this.state !== 'authenticating') return;
     this.inviteTokenHex = null; // single-use: admitted server-side (RAM)
-    this.reconnectAttempt = 0;
     this.setState('connected');
     this.startHeartbeat();
     // Fresh prekey upload on every (re)connect (worker replenishes < 10).
@@ -839,27 +884,34 @@ export class WsClient {
           pubKey: hexToBytes(opk.publicKeyHex),
         })),
       });
-      this.sendFrameBytes(this.makeFrame(FrameType.PreKeyUpload, ZERO_DEVICE_ID, payload));
+      if (socket !== this.socket) return;
+      if (!this.sendFrameBytes(this.makeFrame(FrameType.PreKeyUpload, ZERO_DEVICE_ID, payload))) {
+        this.disconnect(socket);
+        return;
+      }
     } catch {
-      this.onTransportError?.('prekey upload failed');
+      this.disconnect(socket);
+      return;
     }
     // Re-register the browser push subscription on every authentication
     // (the relay keeps subscriptions in RAM only, so a restart — or this
     // reconnect — is when they are refreshed). Never prompts.
-    await this.registerCurrentPushSubscription();
+    void this.registerCurrentPushSubscription();
     // Flush the encrypted outbox (frames stay queued until ACK).
     try {
       const outbox = await this.vault.listOutbox();
+      if (socket !== this.socket) return;
       for (const entry of outbox) {
         if (!this.sendFrameBytes(entry.frame)) {
-          break;
+          this.disconnect(socket);
+          return;
         }
       }
     } catch {
-      this.onTransportError?.('outbox flush failed');
+      this.disconnect(socket);
+      return;
     }
-    // Immediate ping so the header pill shows live RTT without waiting 40s.
-    void this.measureRtt().catch(() => undefined);
+    await this.checkRelay(socket, true);
   }
 
   private async handleDeliver(frame: Frame): Promise<void> {

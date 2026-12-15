@@ -1034,6 +1034,18 @@ export class VaultService {
       }
     }
     const ext = await this.loadExt();
+    for (const cert of certs) {
+      const pinned = await this.db.getPeerDevice(cert.deviceIdHex);
+      if (pinned?.ed25519PubKeyHex && pinned.ed25519PubKeyHex !== cert.deviceEd25519PublicKeyHex) {
+        throw new Error('vault: conflicting peer identity');
+      }
+      for (const [id, known] of Object.entries(ext.directory)) {
+        if (known.devices.some((d) => d.deviceIdHex === cert.deviceIdHex &&
+            (id !== userIdHex || d.deviceEd25519PublicKeyHex !== cert.deviceEd25519PublicKeyHex))) {
+          throw new Error('vault: conflicting device certificate');
+        }
+      }
+    }
     let entry = ext.directory[userIdHex];
     if (entry !== undefined && entry.userEd25519PublicKeyHex.toLowerCase() !== userPubHex) {
       throw new Error('vault: user key mismatch for existing directory entry');
@@ -1348,6 +1360,11 @@ export class VaultService {
     const ext = await this.loadExt();
     const key = meta.groupIdHex.toLowerCase();
     const existing = ext.groups[key];
+    if (existing && (existing.creatorUserEd25519PublicKeyHex !== meta.creatorUserEd25519PublicKeyHex ||
+        (existing.epoch === meta.epoch && existing.signatureHex !== meta.signatureHex))) {
+      throw new Error('vault: conflicting group metadata');
+    }
+    if (existing?.epoch === meta.epoch && await this.db.getConversation(key)) return existing;
     if (existing !== undefined && existing.epoch > meta.epoch) {
       return existing; // anti-rollback: never downgrade epoch
     }

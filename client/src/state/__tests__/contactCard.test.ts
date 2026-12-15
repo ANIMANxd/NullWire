@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { encodeContactCard, parseContactCard, shortDeviceId, type ContactCard } from '../contactCard';
+import { contactLink, encodeContactCard, parseContactCard, shortDeviceId, type ContactCard } from '../contactCard';
 
 const card: ContactCard = {
   version: 1,
@@ -21,6 +21,17 @@ describe('contact card encode/parse', () => {
     expect(parsed.x25519PublicKeyHex).toBe(card.x25519PublicKeyHex);
     expect(parsed.userId).toBe(card.userId);
     expect(parsed.displayName).toBe('Ålice 🔒');
+  });
+
+  it('shares HTTPS fragments without including the current page query or route', () => {
+    const url = new URL(contactLink(encodeContactCard(card), 'https://example.test/path?other=value#old'));
+    expect(url.pathname).toBe('/');
+    expect(url.search).toBe('');
+    expect(url.hash.startsWith('#contact/v1/')).toBe(true);
+    expect(parseContactCard(url.href)).toEqual(card);
+    expect(() => parseContactCard('https://example.test/?contact=abc')).toThrow();
+    expect(() => parseContactCard('https://example.test/#contact/v2/broken')).toThrow();
+    expect(() => parseContactCard('http://example.test/' + url.hash)).toThrow();
   });
 
   it('parses a link without a display name', () => {
@@ -90,6 +101,7 @@ describe('contact card encode/parse', () => {
     expect(parsed.userId).toBe('99'.repeat(16));
     expect(parsed.userEd25519PublicKeyHex).toBe('11'.repeat(32));
     expect(parsed.devices).toHaveLength(2);
+    expect(parseContactCard(contactLink(link, 'https://example.test'))).toEqual(parsed);
     expect(parsed.devices?.[1]?.label).toBe('Laptop');
     expect(parsed.displayName).toBe('Multi Alice');
   });

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
 
   import type { ChatStore, UiMessage } from '../state/chatStore.svelte';
   import {
@@ -19,27 +19,35 @@
 
   interface Props {
     store: ChatStore;
+    drafts: Map<string, string>;
   }
 
-  let { store }: Props = $props();
+  let { store, drafts }: Props = $props();
 
-  let draft = $state('');
+  // App keys this component by conversation. Only text survives navigation.
+  const conversationId = untrack(() => store.activeConversationId);
+  let draft = $state(untrack(() => conversationId ? drafts.get(conversationId) ?? '' : ''));
   let showAttach = $state(false);
   let showRecorder = $state(false);
+  $effect(() => {
+    if (store.call !== null) showRecorder = false;
+    if (!store.isConnected) showAttach = false;
+  });
   let photoInputEl = $state<HTMLInputElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
+  let messageList = $state<HTMLDivElement | null>(null);
   let scrollEl = $state<HTMLElement | null>(null);
+  let chatEl = $state<HTMLDivElement | null>(null);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let attachWrapEl = $state<HTMLDivElement | null>(null);
-  let lastActiveId: string | null = null;
   let lastBottomId: string | null = null;
-  let resetSeenId: string | null = null;
+
 
   let isNearBottom = $state(true);
   let unreadBelow = $state(0);
   let replyToMsg = $state<UiMessage | null>(null);
   let highlightedId = $state<string | null>(null);
-  let pastedImage = $state<{ file: File; url: string } | null>(null);
+  let attachment = $state<{ file: File; url: string | null } | null>(null);
   let dragOver = $state(false);
   let dragCounter = 0;
 
@@ -67,12 +75,8 @@
     return transferActive || callActive;
   });
 
-  // Short header transport label: "Verified • Relay" / "Verified • P2P".
-  const directSubtitle = $derived.by(() => {
-    const trust = active?.verified ? 'Verified' : 'E2EE';
-    const transport = hasActiveP2p ? 'P2P' : store.isConnected ? 'Relay' : 'Offline';
-    return `${trust} • ${transport}`;
-  });
+  const trust = $derived(active?.verified ? 'Verified' : 'E2EE');
+  const transport = $derived(hasActiveP2p ? 'P2P' : store.isConnected ? 'Relay' : store.isConnecting ? 'Connecting' : 'Offline');
 
   /** Colored sender attribution for group messages from other members. */
   function senderAttribution(msg: UiMessage): { name: string; colorClass: string } | null {
@@ -85,85 +89,51 @@
         u.devices.some((d) => d.deviceIdHex.toLowerCase() === msg.senderDeviceIdHex.toLowerCase()),
       )?.userIdHex.toLowerCase();
     }
-    if (senderUser === undefined) return null;
-    const idx = meta.members.findIndex((m) => m.userIdHex.toLowerCase() === senderUser);
+    const idx = meta.members.findIndex((m) => m.userIdHex === senderUser || m.userIdHex === msg.senderDeviceIdHex);
     if (idx < 0) return null;
     const member = meta.members[idx] as (typeof meta.members)[number];
     return { name: member.displayName, colorClass: memberColorClass(idx) };
   }
 
-  // Reset per-conversation composer state (reply/paste/draft do not leak).
+  // ChatView is keyed by conversation. The first page can arrive after
+  // mount, and selecting the same chat again can briefly empty the list.
   $effect(() => {
-    const id = store.activeConversationId;
-    if (id === null) return;
-    if (resetSeenId !== null && id !== resetSeenId) {
-      replyToMsg = null;
-      clearPastedImage();
-      showAttach = false;
-      dragOver = false;
-      dragCounter = 0;
-      unreadBelow = 0;
-      isNearBottom = true;
-      draft = '';
-    }
-    resetSeenId = id;
-  });
-
-  // Smart auto-scroll: stick to the bottom on conversation change, when we
-  // sent the tail message, or while the reader is already near the bottom
-  // (<120px). Otherwise leave the scroll position alone and count unread
-  // below for the floating jump pill.
-  $effect(() => {
-    const activeId = store.activeConversationId;
     const messages = store.messages;
     const last = messages[messages.length - 1];
-    if (activeId === null || last === undefined) return;
-    const conversationChanged = activeId !== lastActiveId;
-    const tailChanged = last.id !== lastBottomId;
-    const prevBottomId = lastBottomId;
-    lastActiveId = activeId;
-    if (!tailChanged && !conversationChanged) return;
-    lastBottomId = last.id;
-    if (conversationChanged) {
+    const previous = lastBottomId;
+    lastBottomId = last?.id ?? null;
+    if (!last || previous === last.id) return;
+    if (previous === null || last.mine || isNearBottom) {
       unreadBelow = 0;
       isNearBottom = true;
-      void tick().then(() => {
-        if (scrollEl !== null) {
-          scrollEl.scrollTop = scrollEl.scrollHeight;
-        }
-      });
-      return;
-    }
-    if (last.mine || isNearBottom) {
-      void tick().then(() => {
-        if (scrollEl !== null) {
-          scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
-          unreadBelow = 0;
-          isNearBottom = true;
-        }
-      });
+      if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
     } else {
-      const idx = prevBottomId !== null ? messages.findIndex((m) => m.id === prevBottomId) : -1;
-      const incoming = messages.slice(idx + 1).filter((m) => !m.mine).length;
-      unreadBelow += Math.max(1, incoming);
+      const index = messages.findIndex((m) => m.id === previous);
+      unreadBelow += messages.slice(index + 1).filter((m) => !m.mine).length;
     }
   });
 
-  function updateNearBottom(): boolean {
+  // The pane resizes with the keyboard and composer. The inner list also
+  // changes independently as fonts, offscreen rows and images settle.
+  $effect(() => {
     const el = scrollEl;
-    if (el === null) return true;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    isNearBottom = distance < 120;
-    // Fix 4: within 60px of the bottom there is nothing unread below.
-    if (distance < 60) unreadBelow = 0;
-    if (isNearBottom) unreadBelow = 0;
-    return isNearBottom;
-  }
+    const list = messageList;
+    if (!el || !list) return;
+    const observer = new ResizeObserver(() => {
+      if (isNearBottom && !store.loadingOlder) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    observer.observe(list);
+    return () => observer.disconnect();
+  });
 
   async function handleScroll(): Promise<void> {
-    updateNearBottom();
     const el = scrollEl;
-    if (el === null || el.scrollTop > 80 || store.loadingOlder || !store.hasMoreOlder) {
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottom = distance < 120;
+    if (isNearBottom) unreadBelow = 0;
+    if (isNearBottom || el.scrollTop > 80 || store.loadingOlder || !store.hasMoreOlder) {
       return;
     }
     const beforeHeight = el.scrollHeight;
@@ -241,10 +211,12 @@
     let guard = 0;
     while (el === null && store.hasMoreOlder && guard < 12) {
       await store.loadOlder();
+      if (store.activeConversationId !== conversationId) return;
       await tick();
       el = document.getElementById(`msg-${id}`);
       guard += 1;
     }
+    if (!el) store.errorMessage = 'Original message unavailable in recent history.';
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     window.setTimeout(() => {
       if (highlightedId === id) highlightedId = null;
@@ -262,30 +234,46 @@
     const el = textareaEl;
     if (el === null) return;
     el.style.height = 'auto';
-    const max = 120; // 5 lines × 24px leading
-    el.style.height = `${Math.min(el.scrollHeight, max)}px`;
-    el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
+    const height = el.scrollHeight;
+    el.style.height = Math.min(height, 120) + 'px';
+    el.style.overflowY = height > el.clientHeight ? 'auto' : 'hidden';
+    if (el.selectionStart === el.value.length) el.scrollTop = height;
   }
 
   $effect(() => {
     void draft;
+    void replyToMsg;
+    void attachment;
     void tick().then(autoGrowTextarea);
   });
 
-  function clearPastedImage(): void {
-    if (pastedImage !== null) {
-      URL.revokeObjectURL(pastedImage.url);
-      pastedImage = null;
+  // Width changes rewrap drafts. A keyboard resize can also reduce the
+  // composer to one line, so recalculate overflow and keep the caret visible.
+  $effect(() => {
+    if (!chatEl || !textareaEl) return;
+    const observer = new ResizeObserver(autoGrowTextarea);
+    observer.observe(chatEl);
+    return () => observer.disconnect();
+  });
+
+  function clearAttachment(): void {
+    if (attachment !== null) {
+      if (attachment.url) URL.revokeObjectURL(attachment.url);
+      attachment = null;
     }
   }
 
   onDestroy(() => {
-    clearPastedImage();
+    if (conversationId && store.own) {
+      if (draft) drafts.set(conversationId, draft);
+      else drafts.delete(conversationId);
+    }
+    clearAttachment();
   });
 
-  function setPastedImage(file: File): void {
-    clearPastedImage();
-    pastedImage = { file, url: URL.createObjectURL(file) };
+  function setAttachment(file: File): void {
+    clearAttachment();
+    attachment = { file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : null };
   }
 
   function onComposerPaste(event: ClipboardEvent): void {
@@ -300,17 +288,28 @@
         : new File([file], `screenshot-${new Date().toISOString().replace(/[:.]/g, '-')}.${file.type.split('/')[1] ?? 'png'}`, {
             type: file.type,
           });
-    setPastedImage(named);
+    setAttachment(named);
   }
 
-  function sendPastedImage(): void {
-    if (pastedImage === null) return;
-    const file = pastedImage.file;
-    const reply = replyToMsg;
-    clearPastedImage();
-    replyToMsg = null;
+  function sendAttachment(): void {
+    if (!store.isConnected || attachment === null) return;
+    const file = attachment.file;
+    clearAttachment();
+    sendOrStage(file);
+  }
+
+  // Returning from a native file picker can revalidate a suspended socket.
+  // Keep the selection local until the user can explicitly send it.
+  function sendOrStage(file: File): void {
     showAttach = false;
-    void store.sendImage(file, reply !== null ? { replyToId: reply.id } : undefined);
+    if (!store.isConnected) {
+      setAttachment(file);
+      return;
+    }
+    const opts = replyToMsg ? { replyToId: replyToMsg.id } : undefined;
+    replyToMsg = null;
+    if (file.type.startsWith('image/')) void store.sendImage(file, opts);
+    else void store.sendFile(file, opts);
   }
 
   function hasFiles(event: DragEvent): boolean {
@@ -342,15 +341,7 @@
     dragCounter = 0;
     dragOver = false;
     const file = event.dataTransfer?.files?.[0];
-    if (file === undefined) return;
-    const reply = replyToMsg;
-    replyToMsg = null;
-    const opts = reply !== null ? { replyToId: reply.id } : undefined;
-    if (file.type.startsWith('image/')) {
-      void store.sendImage(file, opts);
-    } else {
-      void store.sendFile(file, opts);
-    }
+    if (file) sendOrStage(file);
   }
 
   // Escape closes attach popover / reply bar / paste chip / drop frame first
@@ -358,13 +349,15 @@
   $effect(() => {
     if (typeof window === 'undefined') return;
     const handler = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
-      if (showAttach || replyToMsg !== null || pastedImage !== null || dragOver) {
+      if (event.key !== 'Escape' || event.isComposing || document.querySelector('[aria-modal="true"]')
+        || (store.inspectorOpen && window.innerWidth < 1200)) return;
+      if (showAttach || replyToMsg !== null || attachment !== null || dragOver || showRecorder) {
         event.preventDefault();
         event.stopPropagation();
-        showAttach = false;
-        replyToMsg = null;
-        clearPastedImage();
+        if (showAttach) { showAttach = false; return; }
+        if (showRecorder) { showRecorder = false; return; }
+        if (attachment) { clearAttachment(); return; }
+        if (!dragOver) replyToMsg = null;
         dragOver = false;
         dragCounter = 0;
       }
@@ -387,6 +380,7 @@
   });
 
   function sendDraft(): void {
+    if (!store.isConnected) return;
     if (draft.trim().length > 0) {
       const text = draft;
       const reply = replyToMsg;
@@ -402,11 +396,11 @@
       });
       return;
     }
-    sendPastedImage();
+    sendAttachment();
   }
 
   function onComposerKeydown(event: KeyboardEvent): void {
-    if (event.key !== 'Enter' || event.shiftKey) return;
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
     // Desktop (fine pointer): Enter sends, Shift+Enter newline. Touch
     // keyboards keep Enter as newline; the explicit Send button sends.
     const finePointer =
@@ -423,28 +417,12 @@
     sendDraft();
   }
 
-  function onPhotoPicked(event: Event): void {
-    const input = event.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = '';
-    showAttach = false;
-    if (file !== undefined) {
-      const reply = replyToMsg;
-      replyToMsg = null;
-      void store.sendImage(file, reply !== null ? { replyToId: reply.id } : undefined);
-    }
-  }
-
   function onFilePicked(event: Event): void {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
     showAttach = false;
-    if (file !== undefined) {
-      const reply = replyToMsg;
-      replyToMsg = null;
-      void store.sendFile(file, reply !== null ? { replyToId: reply.id } : undefined);
-    }
+    if (file) sendOrStage(file);
   }
 
   function statusIcon(msg: UiMessage): { name: 'clock' | 'check' | 'check-double' | 'alert'; cls: string; label: string } {
@@ -485,7 +463,7 @@
     aria-label="Reply to this message"
     title="Reply"
     onclick={() => startReply(msg)}
-    class="inline-flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full border border-outline bg-surface-elevated text-on-surface-muted opacity-70 transition-opacity duration-state-change ease-state-change hover:text-on-surface hover:opacity-100 focus-visible:opacity-100 active:scale-95 md:opacity-0 md:group-hover/msg:opacity-100 md:focus-visible:opacity-100"
+    class="inline-flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full border border-outline bg-surface-elevated text-on-surface-muted opacity-70 transition-opacity duration-state-change ease-state-change hover:text-on-surface hover:opacity-100 focus-visible:opacity-100 active:scale-95 pointer-fine:opacity-0 pointer-fine:group-hover/msg:opacity-100 pointer-fine:focus-visible:opacity-100"
   >
     <Icon name="reply" size={15} />
   </button>
@@ -493,8 +471,10 @@
 
 <div
   class="relative flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-surface text-on-surface"
+  bind:this={chatEl}
   role="region"
   aria-label="Encrypted chat"
+  style="container: chat / size"
   tabindex="-1"
   ondragenter={onChatDragEnter}
   ondragover={onChatDragOver}
@@ -502,14 +482,14 @@
   ondrop={onChatDrop}
 >
   <!-- Chat header (56px) + safe area -->
-  <header class="shrink-0 border-b border-outline bg-surface px-sm md:border-outline-desktop" style="padding-top: env(safe-area-inset-top)">
+  <header class="shrink-0 border-b border-outline bg-surface px-sm md:border-outline-desktop" style="padding-top: var(--chat-top-inset, env(safe-area-inset-top))">
     <div class="flex h-14 items-center justify-between gap-xs">
       <div class="mr-xs flex min-w-0 flex-1 items-center gap-xs">
         <button
           type="button"
           aria-label="Back to encrypted chats"
           onclick={() => store.backToList()}
-          class="inline-flex h-9 w-8 shrink-0 items-center justify-center rounded-full text-on-surface transition-colors hover:bg-surface-elevated active:scale-95 md:hidden"
+          class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-on-surface transition-colors hover:bg-surface-elevated active:scale-95 md:hidden"
         >
           <Icon name="chevron-left" size={20} />
         </button>
@@ -530,7 +510,8 @@
             <span class="flex min-w-0 items-center gap-xs">
               <Icon name="shield-check" size={13} filled class="shrink-0 text-primary" />
               <span class="min-w-0 truncate font-mono text-mono-sm text-on-surface-muted tabular-nums">
-                {directSubtitle}
+                <span class="full-status">{trust} • {transport}</span>
+                <span class="compact-status">{transport === 'Relay' ? trust : transport}</span>
               </span>
             </span>
           {/if}
@@ -541,16 +522,18 @@
           <button
             type="button"
             aria-label="Start encrypted voice call"
+            disabled={!store.isConnected}
             onclick={() => void store.startVoiceCall()}
-            class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
+            class="inline-flex h-10 w-10 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
           >
             <Icon name="phone" size={18} />
           </button>
           <button
             type="button"
             aria-label="Start encrypted video call"
+            disabled={!store.isConnected}
             onclick={() => void store.startVideoCall()}
-            class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
+            class="inline-flex h-10 w-10 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface active:scale-95"
           >
             <Icon name="video" size={19} />
           </button>
@@ -560,7 +543,7 @@
           aria-label="Conversation info and safety numbers"
           aria-pressed={store.inspectorOpen}
           onclick={() => store.toggleInspector()}
-          class="inline-flex h-9 w-8 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface {store.inspectorOpen ? 'bg-surface-active-row text-on-surface' : ''}"
+          class="inline-flex h-10 w-10 items-center justify-center rounded-full text-on-surface-muted transition-colors hover:bg-surface-elevated hover:text-on-surface {store.inspectorOpen ? 'bg-surface-active-row text-on-surface' : ''}"
         >
           <Icon name="panel" size={18} />
         </button>
@@ -570,13 +553,13 @@
 
   <!-- Message stream: only this pane scrolls; column centered on desktop -->
   <div class="relative flex min-h-0 flex-1 flex-col">
-    <main
+    <section
       bind:this={scrollEl}
       onscroll={() => void handleScroll()}
       aria-label="Encrypted messages"
       class="min-h-0 flex-1 overflow-y-auto px-lg pt-md pb-md"
     >
-      <div class="mx-auto flex w-full max-w-[54rem] flex-col">
+      <div bind:this={messageList} class="mx-auto flex w-full max-w-[54rem] flex-col">
         <div class="flex justify-center pb-xs">
           <div class="inline-flex items-center gap-xs rounded-full border border-outline bg-surface-elevated px-md py-xs">
             <Icon name="lock" size={13} class="shrink-0 text-on-surface-muted" />
@@ -610,7 +593,7 @@
             {/if}
             <div
               id={`msg-${msg.id}`}
-              class="group/msg flex items-center gap-xs [content-visibility:auto] {msg.kind === 'call'
+              class="group/msg flex items-center gap-xs [content-visibility:auto] [contain-intrinsic-block-size:auto_64px] {msg.kind === 'call'
                 ? 'justify-center'
                 : msg.mine
                   ? 'justify-end'
@@ -671,7 +654,7 @@
                     <span class="font-label text-label-md {attribution.colorClass}">{attribution.name}</span>
                   {/if}
                   {@render quoteBlock(msg)}
-                  <p class="font-body text-body-md break-words whitespace-pre-wrap text-on-surface">{msg.text}</p>
+                  <p class="font-body text-body-md [overflow-wrap:anywhere] whitespace-pre-wrap text-on-surface">{msg.text}</p>
                   <div class="flex items-center justify-end gap-xs">
                     <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">{formatBubbleTime(msg.createdAt)}</span>
                     {#if msg.mine}
@@ -688,7 +671,7 @@
           {/each}
         {/if}
       </div>
-    </main>
+    </section>
 
     {#if !isNearBottom && store.messages.length > 0}
       <button
@@ -717,6 +700,7 @@
     <div class="mx-auto flex w-full max-w-[54rem] flex-col gap-sm">
       {#if showRecorder}
         <VoiceRecorder
+          connected={store.isConnected}
           onSend={(info) => {
             showRecorder = false;
             const reply = replyToMsg;
@@ -753,27 +737,32 @@
           </div>
         {/if}
 
-        {#if pastedImage !== null}
-          <div class="flex items-center gap-sm rounded-md border border-outline bg-surface-elevated p-sm" role="group" aria-label="Pasted image preview">
-            <img src={pastedImage.url} alt="" aria-hidden="true" class="h-12 w-12 shrink-0 rounded-sm border border-outline object-cover" />
+        {#if attachment !== null}
+          <div class="flex items-center gap-sm rounded-md border border-outline bg-surface-elevated p-sm" role="group" aria-label="Attachment preview">
+            {#if attachment.url}
+              <img src={attachment.url} alt="" aria-hidden="true" class="h-12 w-12 shrink-0 rounded-sm border border-outline object-cover" />
+            {:else}
+              <Icon name="file" size={22} class="shrink-0 text-primary" />
+            {/if}
             <div class="flex min-w-0 flex-1 flex-col">
-              <span class="truncate font-body text-body-sm text-on-surface">{pastedImage.file.name}</span>
+              <span class="truncate font-body text-body-sm text-on-surface">{attachment.file.name}</span>
               <span class="font-mono text-mono-sm text-on-surface-muted tabular-nums">
-                {formatBytes(pastedImage.file.size)} • Ready to encrypt
+                {formatBytes(attachment.file.size)} • Ready to encrypt
               </span>
             </div>
             <button
               type="button"
-              aria-label="Send pasted image"
-              onclick={sendPastedImage}
+              aria-label="Send attachment"
+              disabled={!store.isConnected}
+              onclick={sendAttachment}
               class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-primary bg-primary text-on-primary active:scale-95"
             >
               <Icon name="send" size={17} />
             </button>
             <button
               type="button"
-              aria-label="Remove pasted image"
-              onclick={clearPastedImage}
+              aria-label="Remove attachment"
+              onclick={clearAttachment}
               class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-on-surface-muted hover:bg-surface-card hover:text-on-surface active:scale-95"
             >
               <Icon name="x" size={16} />
@@ -786,6 +775,7 @@
             <button
               type="button"
               aria-label="Attach encrypted photo, voice note, or file"
+              disabled={!store.isConnected}
               aria-pressed={showAttach}
               aria-haspopup="menu"
               onclick={() => {
@@ -805,7 +795,7 @@
                   type="button"
                   role="menuitem"
                   onclick={() => photoInputEl?.click()}
-                  class="flex w-full items-center gap-sm rounded-sm px-sm py-xs text-left font-body text-body-sm text-on-surface transition-colors hover:bg-surface-card active:scale-[0.99]"
+                  class="flex min-h-10 w-full items-center gap-sm rounded-sm px-sm py-xs text-left font-body text-body-sm text-on-surface transition-colors hover:bg-surface-card active:scale-[0.99]"
                 >
                   <Icon name="image" size={18} class="shrink-0 text-primary" />
                   <span>Photo</span>
@@ -817,7 +807,7 @@
                     showAttach = false;
                     showRecorder = true;
                   }}
-                  class="flex w-full items-center gap-sm rounded-sm px-sm py-xs text-left font-body text-body-sm text-on-surface transition-colors hover:bg-surface-card active:scale-[0.99]"
+                  class="flex min-h-10 w-full items-center gap-sm rounded-sm px-sm py-xs text-left font-body text-body-sm text-on-surface transition-colors hover:bg-surface-card active:scale-[0.99]"
                 >
                   <Icon name="mic" size={18} class="shrink-0 text-primary" />
                   <span>Voice note</span>
@@ -826,7 +816,7 @@
                   type="button"
                   role="menuitem"
                   onclick={() => fileInputEl?.click()}
-                  class="flex w-full items-center gap-sm rounded-sm px-sm py-xs text-left font-body text-body-sm text-on-surface transition-colors hover:bg-surface-card active:scale-[0.99]"
+                  class="flex min-h-10 w-full items-center gap-sm rounded-sm px-sm py-xs text-left font-body text-body-sm text-on-surface transition-colors hover:bg-surface-card active:scale-[0.99]"
                 >
                   <Icon name="file" size={18} class="shrink-0 text-primary" />
                   <span>File</span>
@@ -838,18 +828,20 @@
             <textarea
               bind:this={textareaEl}
               aria-label="Encrypted message"
-              placeholder="Encrypted message..."
+              style:--preview-height={(replyToMsg ? 50 : 0) + (attachment ? 74 : 0) + 'px'}
+              placeholder="Message…"
               autocomplete="off"
               rows="1"
-              class="max-h-[120px] w-full resize-none overflow-hidden border-none bg-transparent p-0 font-body text-[16px] leading-[24px] text-on-surface placeholder:text-on-surface-muted focus:outline-none"
+              class="w-full resize-none overflow-hidden border-none bg-transparent p-0 font-body text-[16px] leading-[24px] text-on-surface placeholder:text-on-surface-muted focus:outline-none"
               bind:value={draft}
               onkeydown={onComposerKeydown}
             ></textarea>
           </div>
-          {#if draft.trim().length > 0 || pastedImage !== null}
+          {#if draft.trim().length > 0 || attachment !== null}
             <button
               type="submit"
               aria-label="Send encrypted message"
+              disabled={!store.isConnected}
               onpointerdown={(e) => e.preventDefault()}
               onmousedown={(e) => e.preventDefault()}
               class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-primary bg-primary text-on-primary transition-colors duration-state-change ease-state-change active:scale-95"
@@ -860,6 +852,7 @@
             <button
               type="button"
               aria-label="Record voice note"
+              disabled={!store.isConnected}
               onclick={() => {
                 showAttach = false;
                 showRecorder = true;
@@ -870,7 +863,7 @@
             </button>
           {/if}
         </form>
-        <input bind:this={photoInputEl} type="file" accept="image/*" class="hidden" aria-label="Choose a photo to compress and send" onchange={onPhotoPicked} />
+        <input bind:this={photoInputEl} type="file" accept="image/*" class="hidden" aria-label="Choose a photo to compress and send" onchange={onFilePicked} />
         <input bind:this={fileInputEl} type="file" class="hidden" aria-label="Choose a file to send" onchange={onFilePicked} />
       {/if}
     </div>
@@ -884,8 +877,48 @@
     >
       <div class="flex flex-col items-center gap-sm rounded-md border-2 border-dashed border-primary bg-surface-elevated px-xl py-xl text-center">
         <Icon name="upload" size={28} class="text-primary" />
-        <span class="font-title text-title-md text-on-surface">Drop to encrypt & send</span>
+        <span class="font-title text-title-md text-on-surface">{store.isConnected ? 'Drop to encrypt & send' : 'Drop to attach'}</span>
       </div>
     </div>
   {/if}
 </div>
+
+<style>
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Reserve room for the header, composer padding and one message line. */
+  textarea {
+    max-height: clamp(24px, calc(100cqh - 140px - var(--preview-height) - env(safe-area-inset-top) - env(safe-area-inset-bottom)), 120px);
+  }
+
+  .compact-status {
+    display: none;
+  }
+
+  @container chat (max-width: 359px) {
+    .full-status {
+      display: none;
+    }
+    .compact-status {
+      display: inline;
+    }
+  }
+
+  @container chat (max-height: 260px) {
+    header > div {
+      height: 40px;
+    }
+    [aria-label="Replying to a message"] > div {
+      flex-direction: row;
+      align-items: center;
+      gap: var(--spacing-sm);
+    }
+    [aria-label="Attachment preview"] img {
+      width: 32px;
+      height: 32px;
+    }
+  }
+</style>

@@ -287,6 +287,68 @@ describe('WsClient deliver → persist → ACK ordering', () => {
   });
 });
 
+describe('Chat readiness', () => {
+  it('waits for the matching post-outbox pong, then rechecks on wake without replaying the outbox', async () => {
+    const socket = new FakeSocket();
+    const vault = fakeVault(new Uint8Array([9, 9, 9]));
+    const client = makeClient(vault, socket);
+    const ready = vi.fn();
+    client.onChatReady = ready;
+    await connectAuthed(client, socket);
+    expect(ready).not.toHaveBeenCalled();
+    const ping = socket.sentFrames().find((frame) => frame.type === FrameType.Ping);
+    expect(ping).toBeDefined();
+    const pong = frameBytes(FrameType.Pong, encodePongPayload(), bytesToHex(ping!.msgId));
+    socket.emitMessage(frameBytes(FrameType.Pong, encodePongPayload(), '11'.repeat(16)));
+    await flushMicrotasks();
+    expect(ready).not.toHaveBeenCalled();
+    socket.emitMessage(pong);
+    await flushMicrotasks();
+    expect(ready.mock.calls).toEqual([[true]]);
+    client.wake();
+    expect(ready.mock.calls).toEqual([[true], [false]]);
+    socket.emitMessage(pong);
+    await flushMicrotasks();
+    expect(ready.mock.calls).toEqual([[true], [false], [true]]);
+    expect(socket.sent.filter((b) => bytesToHex(b) === '090909')).toHaveLength(1);
+    client.close();
+  });
+
+  it('closes a silent socket without enabling sends', async () => {
+    vi.useFakeTimers();
+    const socket = new FakeSocket();
+    const client = makeClient(fakeVault(), socket);
+    client.onChatReady = vi.fn();
+    try {
+      await connectAuthed(client, socket);
+      await vi.advanceTimersByTimeAsync(10_001);
+      expect(client.state).toBe('closed');
+      expect(client.onChatReady).not.toHaveBeenCalled();
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not use a superseded connection to flush or report readiness', async () => {
+    const socket = new FakeSocket();
+    const vault = fakeVault();
+    let finish!: () => void;
+    vault.listOutbox = () => new Promise((resolve) => {
+      finish = () => resolve([{ id: 'late', frame: new Uint8Array([9]) }]);
+    });
+    const client = makeClient(vault, socket);
+    client.onChatReady = vi.fn();
+    await connectAuthed(client, socket);
+    client.close();
+    finish();
+    await flushMicrotasks();
+    expect(socket.sent.some((b) => b.length === 1)).toBe(false);
+    expect(socket.sentFrames().some((frame) => frame.type === FrameType.Ping)).toBe(false);
+    expect(client.onChatReady).not.toHaveBeenCalled();
+  });
+});
+
 describe('WsClient heartbeat RTT + reconnect backoff', () => {
   it('measures RTT from the PONG echoing our PING MsgID', async () => {
     const socket = new FakeSocket();

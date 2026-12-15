@@ -6,9 +6,22 @@
 
   interface Props {
     store: ChatStore;
+    pendingContact: string;
   }
 
-  let { store }: Props = $props();
+  let { store, pendingContact }: Props = $props();
+
+  let linkCopied = $state(false);
+  let manualCopy = $state(false);
+
+  async function copyPendingLink(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(pendingContact);
+      linkCopied = true;
+    } catch {
+      manualCopy = true;
+    }
+  }
 
   let displayName = $state('');
   let serverUrl = $state('');
@@ -75,7 +88,7 @@
 <main class="flex h-full items-center justify-center overflow-y-auto bg-surface px-lg py-xl">
   <section
     aria-label="First-run setup"
-    class="flex w-full max-w-[28rem] flex-col gap-lg rounded-xl border border-outline bg-surface-elevated p-xl"
+    class="my-auto flex w-full max-w-[28rem] flex-col gap-lg rounded-xl border border-outline bg-surface-elevated p-xl"
   >
     <div class="flex flex-col items-center gap-md text-center">
       <div class="flex h-12 w-12 items-center justify-center rounded-full border border-outline-outgoing bg-primary-container">
@@ -89,6 +102,19 @@
         </p>
       </div>
     </div>
+
+    {#if pendingContact}
+      <section class="flex flex-col gap-sm rounded-md bg-primary-container p-md font-body text-body-sm text-on-primary-container">
+        <p>Finish setup to open your friend’s chat. New devices still need a relay invite.</p>
+        <p>Already use NullWire? Open this link in the browser where you set it up.</p>
+        <button type="button" class="min-h-10 rounded-full border border-outline-outgoing font-label text-label-md"
+          onclick={() => void copyPendingLink()}>{linkCopied ? 'Link copied' : 'Copy contact link'}</button>
+        {#if manualCopy}
+          <textarea class={inputClass} rows="2" readonly aria-label="Contact link" value={pendingContact}
+            onfocus={(event) => event.currentTarget.select()}></textarea>
+        {/if}
+      </section>
+    {/if}
 
     <form class="flex flex-col gap-md" onsubmit={submit}>
       <div class="flex flex-col gap-xs">

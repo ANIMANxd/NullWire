@@ -150,11 +150,10 @@ async function makeSimClient(masterKeyHex: string, inviteTokenHex: string): Prom
 }
 
 async function connectAndSync(sim: SimClient): Promise<void> {
+  let ready = false;
+  sim.transport.onChatReady = (value) => { ready = value; };
   sim.transport.connect();
-  await pollUntil('transport connected', () => sim.transport.state === 'connected');
-  // A successful PONG proves the server has processed everything sent on
-  // this socket before the ping (notably the PREKEY_UPLOAD on AUTH_OK).
-  await sim.transport.measureRtt(10_000);
+  await pollUntil('chat ready after relay round trip', () => ready);
 }
 
 beforeAll(async () => {

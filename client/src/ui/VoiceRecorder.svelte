@@ -6,11 +6,13 @@
   import Icon from './icons/Icon.svelte';
 
   interface Props {
+    connected: boolean;
     onSend: (info: VoiceNoteInfo) => void;
     onCancel: () => void;
   }
 
-  let { onSend, onCancel }: Props = $props();
+  let pending = $state.raw<VoiceNoteInfo | null>(null);
+  let { connected, onSend, onCancel }: Props = $props();
 
   const MAX_DURATION_MS = 5 * 60 * 1000;
   const MIME_CANDIDATES = [
@@ -21,6 +23,7 @@
     'audio/ogg;codecs=opus',
   ] as const;
 
+  let disposed = false;
   let recording = $state(false);
   let elapsedMs = $state(0);
   let peaks = $state<number[]>([]);
@@ -98,6 +101,10 @@
   }
 
   function stop(intent: 'send' | 'cancel'): void {
+    if (pending && intent === 'send') {
+      if (connected) onSend(pending);
+      return;
+    }
     if (recorder === null || recorder.state === 'inactive') {
       cleanupAudio();
       if (intent === 'cancel') onCancel();
@@ -117,6 +124,7 @@
     mimeType = pickMimeType();
     try {
       stream = await nav.mediaDevices.getUserMedia({ audio: true });
+      if (disposed) return cleanupAudio();
     } catch {
       error = 'Microphone permission denied.';
       return;
@@ -127,6 +135,7 @@
       if (AudioCtor !== undefined) {
         audioCtx = new AudioCtor();
         await audioCtx.resume().catch(() => undefined);
+        if (disposed) return;
         const source = audioCtx.createMediaStreamSource(stream);
         analyser = audioCtx.createAnalyser();
         analyser.fftSize = 256;
@@ -155,7 +164,9 @@
       cleanupAudio();
       finishing = null;
       if (intent === 'send' && blob.size > 0) {
-        onSend({ blob, durationMs, peaks: capturedPeaks, contentType: capturedType });
+        const info = { blob, durationMs, peaks: capturedPeaks, contentType: capturedType };
+        if (connected) onSend(info);
+        else pending = info;
       } else if (intent === 'cancel') {
         onCancel();
       }
@@ -173,12 +184,15 @@
   }
 
   onMount(() => {
-    void start();
+    void start().catch(() => {
+      cleanupAudio();
+      error = 'Could not start recording. Check your microphone and try again.';
+    });
   });
 
   onDestroy(() => {
+    disposed = true;
     finishing = null;
-    cleanupAudio();
     try {
       if (recorder !== null && recorder.state !== 'inactive') {
         recorder.stop();
@@ -186,6 +200,7 @@
     } catch {
       // already stopped
     }
+    cleanupAudio();
   });
 </script>
 
@@ -226,14 +241,18 @@
       </button>
       <button
         type="button"
-        aria-label="Send voice note"
-        disabled={!recording}
+        aria-label={recording && !connected ? 'Stop recording and keep voice note' : 'Send voice note'}
+        disabled={pending ? !connected : !recording}
         onclick={() => stop('send')}
         class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary text-on-primary transition-opacity active:scale-95 disabled:opacity-50"
       >
-        <Icon name="send" size={18} />
+        {#if recording && !connected}
+          <span class="h-3 w-3 rounded-sm bg-on-primary"></span>
+        {:else}
+          <Icon name="send" size={18} />
+        {/if}
       </button>
     </div>
-    <p class="font-mono text-mono-sm text-on-surface-muted tabular-nums">OPUS • 20 KBPS • MAX 5:00 • LOCAL ENCRYPTION</p>
+    <p class="font-mono text-mono-sm text-on-surface-muted tabular-nums">{pending ? (connected ? 'Voice note ready. Tap send.' : 'Voice note paused. Stay here to send after reconnecting.') : 'OPUS • 20 KBPS • MAX 5:00 • LOCAL ENCRYPTION'}</p>
   {/if}
 </div>

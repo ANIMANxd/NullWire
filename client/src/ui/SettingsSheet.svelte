@@ -260,11 +260,11 @@
     aria-label="Settings"
   >
     <form
-      class="flex max-h-[94dvh] w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg md:max-w-[28rem] md:rounded-xl"
+      class="flex max-h-[min(94dvh,calc(100dvh-env(safe-area-inset-top)))] [&>*]:shrink-0 w-full flex-col gap-lg overflow-y-auto rounded-t-xl border border-outline bg-surface p-lg md:max-w-[28rem] md:rounded-xl"
       style="padding-bottom: max(env(safe-area-inset-bottom), 16px)"
       onsubmit={save}
     >
-      <header class="flex items-center justify-between gap-sm">
+      <header class="sticky -top-lg z-10 -my-lg flex items-center bg-surface py-lg justify-between gap-sm">
         <h2 class="font-headline text-headline-lg text-on-surface">Settings</h2>
         <button
           type="button"
@@ -355,7 +355,7 @@
             {#if store.isConnected}
               <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"></span>
               <span class="font-mono text-mono-sm text-primary tabular-nums">Connected</span>
-            {:else if store.connection === 'connecting' || store.connection === 'authenticating'}
+            {:else if store.isConnecting}
               <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"></span>
               <span class="font-mono text-mono-sm text-warning tabular-nums">Connecting</span>
             {:else}

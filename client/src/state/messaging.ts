@@ -185,6 +185,8 @@ function random16(): Uint8Array {
 
 // --- inner payloads -----------------------------------------------------------
 
+type GroupDirectory = Parameters<VaultClient['importUserDevices']>[0];
+
 type InnerPayload =
   | {
       kind: 'text';
@@ -207,7 +209,7 @@ type InnerPayload =
       senderDisplayName?: string;
       replyToId?: string;
     }
-  | { kind: 'group-control'; meta: SignedGroupMetadata }
+  | { kind: 'group-control'; meta: SignedGroupMetadata; directories?: GroupDirectory[] }
   | {
       kind: 'device-directory';
       userIdHex: string;
@@ -271,7 +273,26 @@ function parseInnerPayload(plaintext: Uint8Array): InnerPayload | { kind: 'legac
   }
   if (kind === 'group-control') {
     try {
-      return { kind: 'group-control', meta: parseSignedGroupMetadata(obj['meta']) };
+      const meta = parseSignedGroupMetadata(obj['meta']);
+      const directories: GroupDirectory[] = [];
+      // Optional for compatibility with previously queued controls. The worker
+      // verifies the user key, device certificates and revocations on import.
+      const entries: unknown = obj['directories'];
+      if (Array.isArray(entries) && entries.length <= meta.members.length) {
+        for (const entry of entries as unknown[]) {
+          if (!entry || typeof entry !== 'object') continue;
+          const d = entry as Record<string, unknown>;
+          if (typeof d['userIdHex'] !== 'string' || typeof d['userEd25519PublicKeyHex'] !== 'string' ||
+              !Array.isArray(d['certificates']) || !Array.isArray(d['revocations']) ||
+              !meta.members.some((member) => member.userIdHex === d['userIdHex'])) continue;
+          directories.push({
+            userIdHex: d['userIdHex'], userEd25519PublicKeyHex: d['userEd25519PublicKeyHex'],
+            certificates: d['certificates'] as DeviceCertificate[],
+            revocations: d['revocations'] as DeviceRevocation[],
+          });
+        }
+      }
+      return { kind: 'group-control', meta, directories };
     } catch {
       return { kind: 'invalid' };
     }
@@ -417,7 +438,9 @@ export class MessagingService {
     }
   }
 
-  private directoryMap(dir: DeviceDirectoryView): Map<string, FanOutDeviceRef[]> {
+  // Older groups can name a direct contact by its device ID. A missing
+  // directory alone is never evidence that an arbitrary user ID is routable.
+  private async groupRoutes(ids: string[], dir: DeviceDirectoryView): Promise<Map<string, FanOutDeviceRef[]>> {
     const map = new Map<string, FanOutDeviceRef[]>();
     for (const user of dir.users) {
       map.set(user.userIdHex.toLowerCase(), user.devices.map((d) => ({
@@ -426,7 +449,29 @@ export class MessagingService {
         revoked: d.revoked,
       })));
     }
+    for (const id of ids) {
+      if (map.has(id)) continue;
+      const owner = dir.users.find((user) => user.devices.some((d) => d.deviceIdHex === id));
+      if (owner) {
+        // A device-ID membership covers only that exact device, even after
+        // learning its owner's directory. Never expand it to linked devices.
+        const device = owner.devices.find((d) => d.deviceIdHex === id);
+        if (device && !device.revoked) map.set(id, [{ userIdHex: id, deviceIdHex: id }]);
+        continue;
+      }
+      if (dir.users.some((u) => u.revocations.some((rev) => rev.deviceIdHex === id))) continue;
+      const peer = await this.vault.getPeerDevice(id);
+      if (peer?.hasSession || peer?.ed25519PubKeyHex) {
+        map.set(id, [{ userIdHex: id, deviceIdHex: id }]);
+      }
+    }
     return map;
+  }
+
+  private groupSender(meta: SignedGroupMetadata, device: string, directory: DeviceDirectoryView) {
+    if (directory.users.some((user) => user.devices.some((d) => d.deviceIdHex === device && d.revoked))) return;
+    const user = this.resolveUserForDevice(device, directory);
+    return meta.members.find((member) => member.userIdHex === user || member.userIdHex === device);
   }
 
   private resolveUserForDevice(deviceIdHex: string, dir: DeviceDirectoryView): string {
@@ -507,6 +552,10 @@ export class MessagingService {
       return null;
     }
     const bundle = await this.transport.fetchPreKeyBundle(peerDeviceIdHex);
+    const pinned = await this.vault.getPeerDevice(peerDeviceIdHex);
+    if (pinned?.ed25519PubKeyHex && pinned.ed25519PubKeyHex !== bytesToHex(bundle.identityEd25519PubKey)) {
+      throw new Error('messaging: peer identity has changed');
+    }
     const dir = directory ?? (await this.loadDirectory().catch(() => undefined));
     if (dir !== undefined) {
       for (const user of dir.users) {
@@ -856,9 +905,10 @@ export class MessagingService {
     const createdAt = input.createdAt ?? this.now();
     const replyToId = sanitizeReplyToId(input.replyToId);
     const senderDisplayName = await this.resolveOwnDisplayName(input.senderDisplayName);
-    const directory = await this.loadDirectory();
+    const directory = await this.vault.getDeviceDirectory();
     const ownUser = this.ownUserId(directory);
-    const plan = buildFanOutPlan(input.meta, this.directoryMap(directory), ownUser ?? '', ownHex);
+    const routes = await this.groupRoutes(input.meta.members.map((m) => m.userIdHex), directory);
+    const plan = buildFanOutPlan(input.meta, routes, ownUser ?? '', ownHex);
     await this.vault.putMessage({
       id: midHex,
       conversationId: input.groupIdHex,
@@ -943,9 +993,10 @@ export class MessagingService {
     const thumbnail = input.thumbnail ?? null;
     const replyToId = sanitizeReplyToId(input.replyToId);
     const senderDisplayName = await this.resolveOwnDisplayName(input.senderDisplayName);
-    const directory = await this.loadDirectory();
+    const directory = await this.vault.getDeviceDirectory();
     const ownUser = this.ownUserId(directory);
-    const plan = buildFanOutPlan(input.group, this.directoryMap(directory), ownUser ?? '', ownHex);
+    const routes = await this.groupRoutes(input.group.members.map((m) => m.userIdHex), directory);
+    const plan = buildFanOutPlan(input.group, routes, ownUser ?? '', ownHex);
 
     const stored = await this.vault.mediaPut(input.data);
     const placeholderHash = thumbnail !== null ? (await this.vault.mediaPut(thumbnail)).hashHex : null;
@@ -1023,37 +1074,64 @@ export class MessagingService {
   private async distributeGroupControl(
     meta: SignedGroupMetadata,
     extraUserIdHexes: string[] = [],
-  ): Promise<void> {
+    deviceAliasesOnly = false,
+  ): Promise<number> {
     const { ownDeviceId, ownHex } = await this.requireOwn();
-    const directory = await this.loadDirectory();
+    const directory = await this.vault.getDeviceDirectory();
     const ownUser = this.ownUserId(directory) ?? '';
-    const plan = buildFanOutPlan(meta, this.directoryMap(directory), ownUser, ownHex);
+    const ids = meta.members.map((m) => m.userIdHex);
+    const routes = await this.groupRoutes([...ids, ...extraUserIdHexes], directory);
+    const plan = buildFanOutPlan(meta, routes, ownUser, ownHex);
+    // A new member need not already be friends with every other member.
+    // Send only signed directory material for current members, inside E2EE.
+    const directories = directory.users.filter((u) => ids.includes(u.userIdHex)).map((u) => ({
+      userIdHex: u.userIdHex,
+      userEd25519PublicKeyHex: u.userEd25519PublicKeyHex,
+      certificates: u.devices.filter((d) => !d.revoked).map((d) => d.certificate),
+      revocations: u.revocations,
+    }));
     const targets = new Map<string, boolean>();
     for (const r of plan) targets.set(r.deviceIdHex.toLowerCase(), r.isSelfSync);
     for (const userIdHex of extraUserIdHexes) {
-      for (const deviceIdHex of this.devicesForUser(userIdHex, directory)) {
+      for (const { deviceIdHex, revoked } of routes.get(userIdHex) ?? []) {
+        if (revoked) continue;
         if (deviceIdHex !== ownHex.toLowerCase() && !targets.has(deviceIdHex)) {
           targets.set(deviceIdHex, false);
         }
       }
     }
+    let missed = ids.filter((id) => id !== ownUser && !routes.get(id)?.some((d) => !d.revoked)).length;
     const controlMid = bytesToHex(this.randomBytes(16));
     for (const [deviceIdHex, isSelfSync] of targets) {
+      if (deviceAliasesOnly && !ids.includes(deviceIdHex)) continue;
       try {
         await this.sendToDevice({
           recipientDeviceIdHex: deviceIdHex,
           isSelfSync,
-          inner: { kind: 'group-control', meta },
+          inner: { kind: 'group-control', meta,
+            directories: plan.some((r) => r.deviceIdHex === deviceIdHex) ? directories : [],
+          },
           midHex: controlMid,
           conversationId: meta.groupIdHex,
           directory,
           ownDeviceId,
         });
       } catch {
-        // Best-effort per recipient; retry happens on membership re-share.
+        missed++;
       }
     }
+    return missed;
   }
+
+  async resendGroupInvites(groupIdHex: string, deviceAliasesOnly = false): Promise<number> {
+    const meta = await this.vault.getGroup(groupIdHex);
+    if (!meta || meta.creatorUserIdHex !== this.ownUserIdHex) {
+      throw new Error('Only the group creator can resend invitations.');
+    }
+    return this.distributeGroupControl(meta, [], deviceAliasesOnly);
+  }
+
+  onIncompleteInvites?: () => void;
 
   /** Create a group in the vault (signed by the User master key) + distribute control. */
   async createGroup(input: {
@@ -1061,7 +1139,7 @@ export class MessagingService {
     members: Array<{ userIdHex: string; displayName: string }>;
   }): Promise<SignedGroupMetadata> {
     const meta = await this.vault.createGroup(input);
-    await this.distributeGroupControl(meta);
+    if (await this.distributeGroupControl(meta)) this.onIncompleteInvites?.();
     return meta;
   }
 
@@ -1073,7 +1151,7 @@ export class MessagingService {
     displayName?: string;
   }): Promise<SignedGroupMetadata> {
     const meta = await this.vault.updateGroupMembership(input);
-    await this.distributeGroupControl(meta, input.action === 'remove' ? [input.userIdHex] : []);
+    if (await this.distributeGroupControl(meta, input.action === 'remove' ? [input.userIdHex] : [])) this.onIncompleteInvites?.();
     return meta;
   }
 
@@ -1294,7 +1372,7 @@ export class MessagingService {
     if (routing.groupIdHex !== undefined) {
       const meta = await this.vault.getGroup(routing.groupIdHex).catch(() => null);
       if (meta === null) return 'rejected';
-      const member = meta.members.find((m) => m.userIdHex.toLowerCase() === senderUser);
+      const member = this.groupSender(meta, senderHex, directory);
       if (member === undefined) return 'delivered'; // removed/stale sender: swallow
       senderDisplay = member.displayName;
       conversationId = routing.groupIdHex;
@@ -1386,7 +1464,13 @@ export class MessagingService {
       // Signature verification runs in the vault worker (putGroup);
       // an invalid signature throws there and the message is rejected.
       try {
-        await this.vault.putGroup(inner.meta);
+        const stored = await this.vault.putGroup(inner.meta);
+        if (stored.epoch !== inner.meta.epoch) return 'delivered';
+        for (const entry of inner.directories ?? []) {
+          if (entry.userIdHex === this.ownUserIdHex) continue;
+          // A stale certificate must not discard an otherwise valid invitation.
+          await this.vault.importUserDevices(entry).catch(() => undefined);
+        }
       } catch {
         return 'rejected';
       }
@@ -1416,7 +1500,7 @@ export class MessagingService {
       const meta = await this.vault.getGroup(inner.groupIdHex).catch(() => null);
       if (meta === null) return 'rejected'; // control must arrive first (same session order)
       if (inner.epoch > meta.epoch) return 'rejected'; // missed a newer control; redeliver later
-      const member = meta.members.find((m) => m.userIdHex.toLowerCase() === senderUser);
+      const member = this.groupSender(meta, senderHex, directory);
       if (member === undefined) return 'delivered'; // removed member: swallow, ACK to stop retries
       if ((await this.vault.getMessage(inner.midHex).catch(() => null)) !== null) {
         return 'delivered';
