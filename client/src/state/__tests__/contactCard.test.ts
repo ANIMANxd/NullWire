@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { contactLink, encodeContactCard, parseContactCard, shortDeviceId, type ContactCard } from '../contactCard';
+import { compactContactQr, contactLink, encodeContactCard, parseContactCard, shortDeviceId, type ContactCard } from '../contactCard';
 
 const card: ContactCard = {
   version: 1,
@@ -12,6 +12,21 @@ const card: ContactCard = {
 };
 
 describe('contact card encode/parse', () => {
+  it('preserves all devices, primary selection and Unicode in a compact QR', () => {
+    const devices = ['01'.repeat(16), card.deviceIdHex].map((deviceIdHex) => ({
+      version: 1 as const, deviceIdHex, userIdHex: card.userId,
+      deviceEd25519PublicKeyHex: card.ed25519PublicKeyHex,
+      deviceX25519PublicKeyHex: card.x25519PublicKeyHex, signatureHex: 'ab'.repeat(64),
+      label: 'Phone. 📱', issuedAtMs: 1700000000000, expiresAtMs: 1900000000000,
+    }));
+    const original = encodeContactCard({ ...card, version: 2, userEd25519PublicKeyHex: 'aa'.repeat(32), devices });
+    const qr = compactContactQr(original);
+    expect(parseContactCard(qr)).toEqual(parseContactCard(original));
+    expect(() => parseContactCard(qr.split('.').slice(0, -1).join('.'))).toThrow();
+    expect(() => parseContactCard(qr.replace('.1.', '.9.'))).toThrow();
+    expect(compactContactQr(encodeContactCard(card))).toBe(encodeContactCard(card));
+  });
+
   it('round-trips the canonical link incl. unicode display name', () => {
     const link = encodeContactCard(card);
     expect(link.startsWith('nullwire://contact/v1/')).toBe(true);

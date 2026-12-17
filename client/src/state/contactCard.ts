@@ -16,7 +16,7 @@
  * must not be all-zero.
  */
 
-import { hexToBytes } from '../crypto/bytes';
+import { bytesToHex, hexToBytes } from '../crypto/bytes';
 import type { DeviceCertificate } from '../crypto/deviceLink';
 
 export interface ContactCard {
@@ -36,7 +36,10 @@ const HEX64 = /^[0-9a-fA-F]{64}$/;
 const MAX_NAME_BYTES = 256;
 
 function utf8ToBase64Url(text: string): string {
-  const bytes = new TextEncoder().encode(text);
+  return bytesToBase64Url(new TextEncoder().encode(text));
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (const b of bytes) {
     binary += String.fromCharCode(b);
@@ -45,6 +48,10 @@ function utf8ToBase64Url(text: string): string {
 }
 
 function base64UrlToUtf8(text: string, maxBytes: number = MAX_NAME_BYTES): string {
+  return new TextDecoder('utf-8', { fatal: true }).decode(base64UrlToBytes(text, maxBytes));
+}
+
+function base64UrlToBytes(text: string, maxBytes: number): Uint8Array {
   const b64 = text.replaceAll('-', '+').replaceAll('_', '/');
   const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
   const binary = atob(padded);
@@ -52,7 +59,7 @@ function base64UrlToUtf8(text: string, maxBytes: number = MAX_NAME_BYTES): strin
   if (bytes.length > maxBytes) {
     throw new Error('contact card: display name too long');
   }
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  return bytes;
 }
 
 function validateHexFields(deviceIdHex: string, edHex: string, xHex: string): void {
@@ -190,13 +197,64 @@ export function cardFromLink(link: string): string {
   return CARD_PREFIX + value;
 }
 
-/** Parse a web link, deep link, JSON object, or separator-joined hex triple. */
+// QR only. Keep the signed certificates intact, sharing the user fields once.
+// Dots separate base64url fields, so Unicode names and labels are unambiguous.
+export function compactContactQr(text: string): string {
+  if (!text.startsWith('nullwire://contact/v2/')) return text;
+  const card = parseContactCard(text);
+  if (!card.devices || !card.userEd25519PublicKeyHex) return text;
+  const primary = card.devices.findIndex((d) => d.deviceIdHex === card.deviceIdHex);
+  const fields = ['NW2', bytesToBase64Url(hexToBytes(card.userId + card.userEd25519PublicKeyHex)),
+    String(primary), utf8ToBase64Url(card.displayName ?? '')];
+  for (const d of card.devices) {
+    fields.push(bytesToBase64Url(hexToBytes(d.deviceIdHex + d.deviceEd25519PublicKeyHex +
+      d.deviceX25519PublicKeyHex + d.signatureHex)), String(d.issuedAtMs), String(d.expiresAtMs),
+      utf8ToBase64Url(d.label));
+  }
+  return fields.join('.');
+}
+
+function parseCompactQr(text: string): ContactCard {
+  const invalid = new Error('Invalid NullWire QR card. Try scanning again.');
+  const fields = text.split('.');
+  if (fields.length < 8 || fields.length > 124 || fields.length % 4 || !/^[\w.-]+$/.test(text)) throw invalid;
+  const hex = (field: string, size: number) => {
+    const bytes = base64UrlToBytes(field, size);
+    if (bytes.length !== size) throw invalid;
+    return bytesToHex(bytes);
+  };
+  const number = (field: string) => {
+    if (!/^\d+$/.test(field) || !Number.isSafeInteger(Number(field))) throw invalid;
+    return Number(field);
+  };
+  const user = hex(fields[1]!, 48);
+  const userId = user.slice(0, 32);
+  const devices: DeviceCertificate[] = [];
+  for (let i = 4; i < fields.length; i += 4) {
+    const keys = hex(fields[i]!, 144);
+    devices.push({
+      version: 1, userIdHex: userId, deviceIdHex: keys.slice(0, 32),
+      deviceEd25519PublicKeyHex: keys.slice(32, 96),
+      deviceX25519PublicKeyHex: keys.slice(96, 160), signatureHex: keys.slice(160),
+      issuedAtMs: number(fields[i + 1]!), expiresAtMs: number(fields[i + 2]!),
+      label: base64UrlToUtf8(fields[i + 3]!),
+    });
+  }
+  const primary = devices[number(fields[2]!)];
+  if (!primary || new Set(devices.map((d) => d.deviceIdHex)).size !== devices.length) throw invalid;
+  return parseV2Object({ userId, userEd25519PublicKeyHex: user.slice(32), devices,
+    deviceIdHex: primary.deviceIdHex, displayName: base64UrlToUtf8(fields[3]!) });
+}
+
+/** Parse a web link, QR, deep link, JSON object, or separator-joined hex triple. */
 export function parseContactCard(text: string): ContactCard {
   const input = text.trim();
   const trimmed = /^https?:\/\//i.test(input) ? cardFromLink(input) : input;
   if (trimmed.length === 0 || trimmed.length > 22000) {
     throw new Error('contact card: empty or oversized input');
   }
+
+  if (trimmed.startsWith('NW2.')) return parseCompactQr(trimmed);
 
   // JSON paste form.
   if (trimmed.startsWith('{')) {

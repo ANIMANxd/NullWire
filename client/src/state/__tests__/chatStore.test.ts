@@ -7,7 +7,7 @@ import type { WsSocketLike } from '../../transport/wsClient';
 import { VaultClient, type VaultPort } from '../../workers/vaultClient';
 import { VaultService } from '../../workers/vaultService';
 import { ChatStore, mapCallOutcome, vaultErrorCodeFor } from '../chatStore.svelte';
-import { contactLink, encodeContactCard, parseContactCard } from '../contactCard';
+import { compactContactQr, contactLink, encodeContactCard, parseContactCard } from '../contactCard';
 
 /** Direct VaultService port (no real Worker needed in Node tests). */
 class ServicePort implements VaultPort {
@@ -113,11 +113,16 @@ describe('ChatStore onboarding + pagination', () => {
     const recipient = await setup(bob.client, 'Bob');
     try {
       const link = contactLink(sender.ownContactCard(), 'https://example.test');
+      const qr = compactContactQr(sender.ownContactCard());
+      expect(qr.length).toBeLessThan(sender.ownContactCard().length / 3);
+      expect(parseContactCard(qr)).toEqual(parseContactCard(link));
       await expect(sender.openContactLink(link)).rejects.toThrow('own contact');
       const bad = parseContactCard(link);
       bad.devices![0]!.signatureHex = '00'.repeat(64);
       await expect(recipient.openContactLink(contactLink(encodeContactCard(bad), 'https://example.test'))).rejects.toThrow();
       expect(recipient.conversations).toHaveLength(0);
+      await expect(recipient.addContactFromText(compactContactQr(encodeContactCard(bad)))).rejects.toThrow();
+      expect(await recipient.addContactFromText(qr)).toBe(sender.own?.deviceIdHex);
       await recipient.openContactLink(link);
       expect(recipient.activeConversation?.title).toBe('Alice');
       expect(recipient.activeConversation?.verified).toBe(false);

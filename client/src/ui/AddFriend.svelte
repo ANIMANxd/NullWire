@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
 
   import type { ChatStore } from '../state/chatStore.svelte';
-  import { contactLink, shortDeviceId } from '../state/contactCard';
+  import { compactContactQr, contactLink, shortDeviceId } from '../state/contactCard';
   import Icon from './icons/Icon.svelte';
   import QrCode from './QrCode.svelte';
 
@@ -19,6 +19,10 @@
   let copied = $state(false);
   let manualCopy = $state(false);
   const card = $derived(open ? store.ownContactCard() : '');
+  const qr = $derived.by(() => {
+    try { return compactContactQr(card); } catch { return card; }
+  });
+  let enlarged = $state(false);
   const link = $derived.by(() => {
     if (!card) return '';
     // A packaged webview's local origin isn't reachable from a friend's phone.
@@ -62,6 +66,7 @@
 
   $effect(() => {
     if (!open) {
+      enlarged = false;
       copied = false;
       manualCopy = false;
       stopCamera();
@@ -249,7 +254,11 @@
 
       {#if tab === 'card'}
         <section aria-label="Your NullWire QR identity card" class="flex flex-col items-center gap-lg rounded-xl border border-outline bg-surface-elevated p-xl">
-          <QrCode text={card} label="Your NullWire public key QR code" />
+          <button type="button" class="flex max-w-full flex-col items-center gap-xs text-label-sm text-on-surface-muted"
+            aria-pressed={enlarged} aria-label="Enlarge QR code" onclick={() => enlarged = !enlarged}>
+            <QrCode text={qr} label="Your NullWire public key QR code" size={enlarged ? 296 : 176} />
+            {enlarged ? 'Show smaller' : 'Tap to enlarge'}
+          </button>
           <div class="flex max-w-full flex-col items-center gap-xs">
             <h3 class="max-w-full text-center font-headline text-headline-lg [overflow-wrap:anywhere] text-on-surface">{store.displayName || 'You'}</h3>
             {#if store.own !== null}
