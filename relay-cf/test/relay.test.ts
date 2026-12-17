@@ -117,6 +117,25 @@ function mailboxCount(ctx: FakeCtx, deviceIdHex?: string): number {
   return Number((rows[0] as { n: number }).n);
 }
 
+function expectUsageMatchesMailbox(ctx: FakeCtx): void {
+  const actual = ctx.storage.sql
+    .exec('SELECT COUNT(*) AS n, COALESCE(SUM(byte_len),0) AS bytes FROM mailbox')
+    .toArray()[0] as { n: number; bytes: number };
+  const global = ctx.storage.sql
+    .exec("SELECT n, bytes FROM mailbox_usage WHERE device = ''")
+    .toArray()[0] as { n: number; bytes: number };
+  expect({ n: Number(global.n), bytes: Number(global.bytes) }).toEqual({ n: Number(actual.n), bytes: Number(actual.bytes) });
+  const actualDevices = ctx.storage.sql
+    .exec('SELECT device_id_hex AS device, COUNT(*) AS n, COALESCE(SUM(byte_len),0) AS bytes FROM mailbox GROUP BY device_id_hex ORDER BY device_id_hex')
+    .toArray()
+    .map((r) => ({ device: String(r.device), n: Number(r.n), bytes: Number(r.bytes) }));
+  const trackedDevices = ctx.storage.sql
+    .exec("SELECT device, n, bytes FROM mailbox_usage WHERE device <> '' ORDER BY device")
+    .toArray()
+    .map((r) => ({ device: String(r.device), n: Number(r.n), bytes: Number(r.bytes) }));
+  expect(trackedDevices).toEqual(actualDevices);
+}
+
 beforeEach(() => {
   vi.unstubAllGlobals();
 });
@@ -237,11 +256,13 @@ describe('NullWireRelay DO', () => {
     await sendFrame(relay, wsA, msgSendFrame(bob.deviceId, msgId, new TextEncoder().encode('while-away')));
     expect(mailboxCount(ctx, bob.deviceIdHex)).toBe(1);
     expect(ctx.storage.alarmAt).not.toBeNull();
+    expectUsageMatchesMailbox(ctx);
 
     const wsB = await authDevice(relay, ctx, bob);
     const flushed = decodedFrames(wsB).find((f) => f.type === FrameType.MsgDeliver);
     expect(flushed).toBeDefined();
     expect(mailboxCount(ctx, bob.deviceIdHex)).toBe(1); // survives until ACK
+    expectUsageMatchesMailbox(ctx);
 
     wsA.clearSent();
     await sendFrame(relay, wsB, {
@@ -254,6 +275,7 @@ describe('NullWireRelay DO', () => {
     });
     expect(mailboxCount(ctx, bob.deviceIdHex)).toBe(0);
     expect(decodedFrames(wsA).some((f) => f.type === FrameType.MsgAck)).toBe(true);
+    expectUsageMatchesMailbox(ctx);
   });
 
   it('mailbox caps: 200 msgs/device and 5MiB/device evict oldest; alarm prunes TTL rows', async () => {
@@ -268,6 +290,7 @@ describe('NullWireRelay DO', () => {
       await sendFrame(relay, wsA, msgSendFrame(bob.deviceId, randomId(), new Uint8Array([i & 0xff])));
     }
     expect(mailboxCount(ctx, bob.deviceIdHex)).toBe(200);
+    expectUsageMatchesMailbox(ctx);
 
     // Byte cap: big envelopes evict oldest until under 5MiB.
     const carol = await makeIdentity();
@@ -279,6 +302,13 @@ describe('NullWireRelay DO', () => {
       carol.deviceIdHex,
     ).toArray()[0] as { n: number; bytes: number };
     expect(Number(carolRows.bytes)).toBeLessThanOrEqual(5 * 1024 * 1024);
+    const carolUsage = ctx.storage.sql.exec(
+      'SELECT n, bytes FROM mailbox_usage WHERE device = ?',
+      carol.deviceIdHex,
+    ).toArray()[0] as { n: number; bytes: number };
+    expect(Number(carolUsage.n)).toBe(Number(carolRows.n));
+    expect(Number(carolUsage.bytes)).toBe(Number(carolRows.bytes));
+    expectUsageMatchesMailbox(ctx);
 
     // Global cap: seed ~102MiB of legacy rows, one real enqueue evicts oldest globally.
     const seededDevice = 'seeded-offline-device';
@@ -296,6 +326,7 @@ describe('NullWireRelay DO', () => {
     await sendFrame(relay, wsA, msgSendFrame(bob.deviceId, randomId(), new Uint8Array([1])));
     const total = ctx.storage.sql.exec('SELECT COALESCE(SUM(byte_len),0) AS bytes FROM mailbox').toArray()[0] as { bytes: number };
     expect(Number(total.bytes)).toBeLessThanOrEqual(100 * 1024 * 1024);
+    expectUsageMatchesMailbox(ctx);
 
     // TTL alarm: expired rows pruned, fresh rows kept, alarm rescheduled while non-empty.
     ctx.storage.sql.exec('UPDATE mailbox SET expires_at = 1 WHERE device_id_hex = ?', seededDevice);
@@ -303,6 +334,8 @@ describe('NullWireRelay DO', () => {
     expect(mailboxCount(ctx, seededDevice)).toBe(0);
     expect(mailboxCount(ctx, bob.deviceIdHex)).toBeGreaterThan(0);
     expect(ctx.storage.alarmAt).not.toBeNull();
+    expect(ctx.storage.sql.exec('SELECT COUNT(*) AS n FROM mailbox_usage WHERE device = ?', seededDevice).toArray()[0]).toEqual({ n: 0 });
+    expectUsageMatchesMailbox(ctx);
   });
 
   it('prekey upload verifies signature; fetch pops OPKs FIFO then signed-only', async () => {

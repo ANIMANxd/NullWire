@@ -79,15 +79,17 @@ function normalizeParams(params: unknown[]): unknown[] {
 
 export class FakeSql {
   private readonly db: SqliteDatabase;
+  readonly queries: string[] = [];
 
   constructor() {
     this.db = new DatabaseSync(':memory:');
   }
 
   exec(sql: string, ...params: unknown[]): { toArray(): Record<string, unknown>[] } {
+    this.queries.push(sql);
     const stmt = this.db.prepare(sql);
     const normalized = normalizeParams(params);
-    if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+    if (/^\s*(SELECT|WITH|PRAGMA|EXPLAIN)\b/i.test(sql)) {
       const rows = stmt.all(...normalized);
       return { toArray: () => rows };
     }
@@ -101,7 +103,19 @@ export class FakeStorage {
   alarmAt: number | null = null;
 
   transactionSync<T>(closure: () => T): T {
-    return closure();
+    this.sql.exec('BEGIN');
+    try {
+      const result = closure();
+      this.sql.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.sql.exec('ROLLBACK');
+      } catch {
+        // transaction already rolled back
+      }
+      throw error;
+    }
   }
 
   async getAlarm(): Promise<number | null> {

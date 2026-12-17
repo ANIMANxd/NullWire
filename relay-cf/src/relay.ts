@@ -17,6 +17,7 @@
  * signed-prekey-only fallback, ephemeral RTC_SIGNAL forwarding with
  * correlated UNKNOWN_DEVICE errors, authenticated RTC_CONFIG.
  */
+import { installUsage, recordRoute } from './usage';
 import { DurableObject } from 'cloudflare:workers';
 
 import {
@@ -138,6 +139,8 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
 
   // --- schema ---------------------------------------------------------------------
 
+  private routeCount?: number;
+
   private ensureSchema(): void {
     const statements = [
       `CREATE TABLE IF NOT EXISTS allowlist (pubkey_hex TEXT PRIMARY KEY, admitted_at INTEGER NOT NULL)`,
@@ -148,9 +151,10 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
       `CREATE TABLE IF NOT EXISTS ack_routes (msg_id_hex TEXT PRIMARY KEY, sender_device_id_hex TEXT NOT NULL, created_at INTEGER NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS push_subs (device_id_hex TEXT PRIMARY KEY, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, last_pushed_at INTEGER NOT NULL DEFAULT 0)`,
     ];
-    for (const sql of statements) {
-      this.ctx.storage.sql.exec(sql);
-    }
+    this.ctx.storage.transactionSync(() => {
+      for (const sql of statements) this.ctx.storage.sql.exec(sql);
+      installUsage(this.ctx.storage.sql);
+    });
   }
 
   private rows(sql: string, ...params: unknown[]): SqlRow[] {
@@ -339,8 +343,8 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
     ws.send(encodeFrame(okFrame));
     // Flush queued offline frames FIFO (rows remain until MSG_ACK).
     const queued = this.rows(
-      'SELECT frame_blob FROM mailbox WHERE device_id_hex = ? ORDER BY seq ASC',
-      deviceIdHex,
+      'SELECT frame_blob FROM mailbox WHERE device_id_hex = ? AND expires_at >= ? ORDER BY seq ASC',
+      deviceIdHex, Date.now(),
     );
     for (const row of queued) {
       const blob = row['frame_blob'];
@@ -437,20 +441,13 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
     const msgIdHex = bytesToHex(frame.msgId);
     const targetSocket = this.socketForDevice(targetHex);
     let enqueued = false;
-    this.ctx.storage.transactionSync(() => {
-      this.exec(
-        'INSERT OR REPLACE INTO ack_routes (msg_id_hex, sender_device_id_hex, created_at) VALUES (?, ?, ?)',
-        msgIdHex,
-        deviceIdHex,
-        nowMs,
-      );
-      this.exec(
-        `DELETE FROM ack_routes WHERE rowid NOT IN (SELECT rowid FROM ack_routes ORDER BY rowid DESC LIMIT ${ACK_ROUTE_CAP})`,
-      );
+    this.routeCount = this.ctx.storage.transactionSync(() => {
+      const count = recordRoute(this.ctx.storage.sql, this.routeCount, ACK_ROUTE_CAP, msgIdHex, deviceIdHex, nowMs);
       if (targetSocket === null) {
         this.enqueueMailbox(targetHex, msgIdHex, deliverBytes, nowMs);
         enqueued = true;
       }
+      return count;
     });
     if (targetSocket !== null) {
       try {
@@ -483,7 +480,7 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
     // Per-device caps: evict oldest-first.
     for (;;) {
       const row = this.rows(
-        'SELECT COUNT(*) AS n, COALESCE(SUM(byte_len), 0) AS bytes FROM mailbox WHERE device_id_hex = ?',
+        'SELECT n, bytes FROM mailbox_usage WHERE device = ?',
         deviceIdHex,
       )[0] as { n: number; bytes: number } | undefined;
       if (row === undefined || (Number(row.n) <= MAX_MAILBOX_MSGS_PER_DEVICE && Number(row.bytes) <= MAX_MAILBOX_BYTES_PER_DEVICE)) break;
@@ -491,7 +488,7 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
     }
     // Global cap: evict oldest-first across all devices.
     for (;;) {
-      const row = this.rows('SELECT COALESCE(SUM(byte_len), 0) AS bytes FROM mailbox')[0] as { bytes: number } | undefined;
+      const row = this.rows("SELECT bytes FROM mailbox_usage WHERE device = ''")[0] as { bytes: number } | undefined;
       if (row === undefined || Number(row.bytes) <= MAX_MAILBOX_BYTES_GLOBAL) break;
       this.exec('DELETE FROM mailbox WHERE seq = (SELECT MIN(seq) FROM mailbox)');
     }
@@ -506,6 +503,7 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
       this.exec('DELETE FROM ack_routes WHERE msg_id_hex = ?', ackedHex);
       return (found[0]?.['sender_device_id_hex'] as string | undefined) ?? null;
     });
+    if (route !== null && this.routeCount !== undefined) this.routeCount--;
     if (route !== null && route !== deviceIdHex) {
       const forward: Frame = {
         version: PROTOCOL_VERSION,
@@ -536,7 +534,7 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
       return;
     }
     this.exec(
-      'INSERT OR REPLACE INTO prekeys (device_id_hex, bundle_blob, updated_at) VALUES (?, ?, ?)',
+      'INSERT INTO prekeys (device_id_hex, bundle_blob, updated_at) VALUES (?, ?, ?) ON CONFLICT(device_id_hex) DO UPDATE SET bundle_blob=excluded.bundle_blob, updated_at=excluded.updated_at WHERE bundle_blob<>excluded.bundle_blob',
       deviceIdHex,
       storedBundleToJson(payload),
       Date.now(),
@@ -640,7 +638,7 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
   private handlePushRegister(deviceIdHex: string, frame: Frame): void {
     const payload = decodePushRegisterPayload(frame.payload);
     this.exec(
-      'INSERT OR REPLACE INTO push_subs (device_id_hex, endpoint, p256dh, auth, last_pushed_at) VALUES (?, ?, ?, ?, 0)',
+      'INSERT INTO push_subs (device_id_hex, endpoint, p256dh, auth, last_pushed_at) VALUES (?, ?, ?, ?, 0) ON CONFLICT(device_id_hex) DO UPDATE SET endpoint=excluded.endpoint, p256dh=excluded.p256dh, auth=excluded.auth, last_pushed_at=0 WHERE endpoint<>excluded.endpoint OR p256dh<>excluded.p256dh OR auth<>excluded.auth',
       deviceIdHex,
       payload.endpoint,
       bytesToHex(payload.p256dh),
@@ -695,11 +693,9 @@ export class NullWireRelay extends DurableObject<RelayEnv> {
     const nowSec = Math.floor(nowMs / 1000);
     this.exec('DELETE FROM mailbox WHERE expires_at < ?', nowMs);
     this.exec('DELETE FROM redeemed_invites WHERE expires_at <= ?', nowSec);
+    this.routeCount = undefined;
     this.exec('DELETE FROM ack_routes WHERE created_at < ?', nowMs - MAILBOX_TTL_MS);
-    this.exec(
-      `DELETE FROM ack_routes WHERE rowid NOT IN (SELECT rowid FROM ack_routes ORDER BY rowid DESC LIMIT ${ACK_ROUTE_CAP})`,
-    );
-    const remaining = this.rows('SELECT COUNT(*) AS n FROM mailbox')[0] as { n: number } | undefined;
+    const remaining = this.rows("SELECT n FROM mailbox_usage WHERE device=''")[0] as { n: number } | undefined;
     if (remaining !== undefined && Number(remaining.n) > 0) {
       await this.ctx.storage.setAlarm(nowMs + ALARM_INTERVAL_MS);
     }
