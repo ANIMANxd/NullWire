@@ -693,11 +693,23 @@ Send button now has `onpointerdown` + `onmousedown` `preventDefault` (tap never 
 - Updated chatStore.svelte.ts, CreateGroupModal, ConversationInspector and ChatView. Group creation waits for connectivity. Opening an affected group as creator retries device-ID invitations once per session. Resend invitations uses the current signed membership and preserves the group ID. Prior messages are not replayed.
 - groupMultiDevice.test.ts now covers the missed invitation, recovery, creator restriction, replies and later directory discovery. All 283 client tests passed, type check clean, PWA built, Go vet and race tests passed. Deployed 727acfc1-5558-4948-9567-9ef2398c0049. Live app, vault worker, service worker and manifest matched the build. Health, push config and WebSocket challenge passed. Actual private group recovery on the user's devices remains unverified. A member without a route to a device-only contact may need a reply from that contact or a card exchange first.
 
+## Compact friend QR cards (2026-12-16)
+
+- Updated contactCard.ts, AddFriend.svelte and QrCode.svelte. Compact QR cards retain all signed device certificates and names. Shared links stay unchanged. The scanner also accepts old cards. The new 176px frame supports tap to enlarge and a four-module quiet zone.
+- Added contactCard and chatStore coverage for Unicode, linked devices, invalid cards, signature verification and imports. A synthetic single-device card dropped from 121 to 69 modules per side at the same error correction level.
+- All 284 client tests passed, type check clean, PWA built, Go vet and race tests passed. Deployed 69b6377b-c134-4328-885f-2f95ad02544a. Live HTML, service worker, JS and CSS matched and relay health passed. Scanning the new format requires the updated client. Physical camera scanning remains untested.
+
+## README refresh (2026-12-16)
+
+- Updated README.md with compact QR scanning, HTTPS contact links, relay readiness and group invitation recovery. Clarified Go and Cloudflare storage differences, corrected the development quickstart and linked to this log for current results.
+- Verified local documentation links and whitespace. All 284 client tests passed, type check and build passed, Go vet and race tests passed. Documentation only.
+
 ## 2026-12-17 — Cloudflare relay read optimization, local verification
 
 Updated relay-cf/src/relay.ts, added src/usage.ts and test/usage.test.ts under relay-cf. Removed per-send ACK sweep, retained durable routes and bounded eviction. Indexed mailbox expiry and ACK lookup, installed transactional usage counters, filtered expired flushes and skipped identical prekey and push upserts. Added regression coverage in test/usage.test.ts, test/relay-optimization.test.ts, test/relay.test.ts and test/fakes.ts. Local workerd full MSG_SEND at 4,096 routes measured 8,195 reads before vs 2 reads after (warm route cache, including eviction); 100 and 1,000 routes dropped from 202 and 2,002 reads to 0 reads. Offline enqueue measured 6 reads / 5 writes before vs 5 reads / 10 writes after; 10 repeated reconnects with identical prekey and push registration measured 20 reads / 40 writes before vs 30 reads / 0 writes after. Monitor extra offline writes. No deployment.
 
 Relay typecheck and 99 tests passed (85 existing + 2 supplied + 12 added). Wrangler dry run: 76.75 KiB Worker bundle, 18.49 KiB gzip. Client typecheck clean, 284/284 tests passed, production build passed. `pnpm install --frozen-lockfile` used existing lockfile. Go vet passed; full race suite passed on this host, including the embedded TURN lifecycle test.
+
 
 ## Isolated Demo Mode for public launch (2026-12-17)
 
