@@ -17,7 +17,10 @@ export default defineConfig({
       srcDir: 'src',
       filename: 'sw.ts',
       registerType: 'autoUpdate',
-      injectRegister: 'auto',
+      // index.html registers /sw.js conditionally (never on /demo), so demo
+      // visits cannot register a worker or touch production service-worker
+      // caches while production PWA behaviour stays unchanged.
+      injectRegister: false,
       manifest: false,
       injectManifest: {
         // wasm included: the vault worker needs sqlite3.wasm to boot

@@ -11,6 +11,17 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="NullWire" />
     <title>NullWire</title>
+    <script>
+      // Demo Mode must never register or update the production service worker.
+      // The root app keeps the same load-time registration as before.
+      if (location.pathname !== '/demo' && !location.pathname.startsWith('/demo/')) {
+        if ('serviceWorker' in navigator) {
+          window.addEventListener('load', function () {
+            navigator.serviceWorker.register('/sw.js', { scope: '/' });
+          });
+        }
+      }
+    </script>
   </head>
   <body>
     <div id="app"></div>
